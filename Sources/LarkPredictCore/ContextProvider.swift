@@ -1,0 +1,898 @@
+import Foundation
+
+public struct ResolvedChatContext: Equatable, Sendable {
+    public let chatId: String
+    public let chatName: String
+    public let messages: [ChatMessage]
+    public let lastMessageId: String
+    public let isLastMessageFromSelf: Bool
+    public let shouldAttachVisualFallback: Bool
+    public let sourceDescription: String
+    public let chatType: String
+    public let isOwnerMentioned: Bool
+    public let threadId: String?
+    public let parentChatName: String
+
+    public var isThread: Bool {
+        (threadId?.isEmpty == false) || chatType == "thread"
+    }
+
+    public init(
+        chatId: String,
+        chatName: String,
+        messages: [ChatMessage],
+        lastMessageId: String,
+        isLastMessageFromSelf: Bool,
+        shouldAttachVisualFallback: Bool,
+        sourceDescription: String,
+        chatType: String = "unknown",
+        isOwnerMentioned: Bool = false,
+        threadId: String? = nil,
+        parentChatName: String = ""
+    ) {
+        self.chatId = chatId
+        self.chatName = chatName
+        self.messages = messages
+        self.lastMessageId = lastMessageId
+        self.isLastMessageFromSelf = isLastMessageFromSelf
+        self.shouldAttachVisualFallback = shouldAttachVisualFallback
+        self.sourceDescription = sourceDescription
+        self.chatType = chatType
+        self.isOwnerMentioned = isOwnerMentioned
+        self.threadId = threadId
+        self.parentChatName = parentChatName
+    }
+}
+
+/// Hybrid 3-layer context provider: persistent chatId cache + read-only SQLite + live `lark-cli --as user` + AX visible fallback.
+public actor ContextProvider {
+    private struct CachedChatRef: Codable {
+        let chatId: String
+        let chatType: String
+        let updatedAt: TimeInterval?
+    }
+
+    private struct CachedThreadRef {
+        let threadId: String
+        let parentChatId: String
+        let parentChatName: String
+        let parentChatType: String
+        let snippets: [String]
+        let updatedAt: TimeInterval
+    }
+
+    private var sqliteReader: SQLiteInboxReader
+    private var larkCLI: LarkCLIClient
+    private var ownerProfile: OwnerProfile
+    private let chatIdCacheURL: URL
+
+    private var chatIdCache: [String: (chatId: String, chatType: String)] = [:]
+    private var p2pCache: [(chatId: String, name: String)] = []
+    private var p2pCacheTime: TimeInterval = 0
+    private var lastNonThreadChat: (chatId: String, chatName: String, chatType: String, updatedAt: TimeInterval)? = nil
+    private var cachedThreads: [CachedThreadRef] = []
+
+    public init(
+        config: LarkPredictConfig,
+        chatIdCacheURL: URL = ConfigStore.defaultURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("chat-id-cache.json")
+    ) {
+        self.sqliteReader = SQLiteInboxReader(dbPath: config.inboxSqlitePath)
+        self.larkCLI = LarkCLIClient(binaryPath: config.larkCliPath)
+        self.ownerProfile = OwnerProfileLoader.load(
+            from: config.feishuConfigPath,
+            contextOverride: config.ownerContextOverride
+        )
+        self.chatIdCacheURL = chatIdCacheURL
+        self.chatIdCache = Self.loadChatIdCacheFromDisk(from: chatIdCacheURL)
+    }
+
+    public static func defaultChatIdCacheURL() -> URL {
+        ConfigStore.defaultURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("chat-id-cache.json")
+    }
+
+    /// Detects auto-named multi-person group titles like `"Alice (甲), Bob (乙), Carol (丙)"`
+    /// so they are never bound to a single participant's 1v1 P2P `chat_id`.
+    public static func looksLikeMultiPersonGroupName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return trimmed.contains(", ") || trimmed.contains("，") || trimmed.contains("、")
+    }
+
+    /// Extracts canonical single-person name variants from Feishu display names like `"Alex Lin (林明)"`
+    /// -> `["Alex Lin (林明)", "Alex Lin", "林明"]`.
+    public static func singlePersonNameVariants(_ name: String) -> [String] {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !looksLikeMultiPersonGroupName(trimmed) else { return [] }
+        var out: [String] = [trimmed]
+
+        let openParens: [(Character, Character)] = [("(", ")"), ("（", "）")]
+        for (open, close) in openParens {
+            if let openIdx = trimmed.firstIndex(of: open),
+               let closeIdx = trimmed.lastIndex(of: close),
+               openIdx < closeIdx {
+                let before = String(trimmed[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let inside = String(trimmed[trimmed.index(after: openIdx)..<closeIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !before.isEmpty { out.append(before) }
+                if !inside.isEmpty { out.append(inside) }
+            }
+        }
+        var dedup: [String] = []
+        var seen = Set<String>()
+        for v in out {
+            let key = v.lowercased()
+            if seen.insert(key).inserted {
+                dedup.append(v)
+            }
+        }
+        return dedup
+    }
+
+    /// Strict P2P name matching: rejects multi-person group names and matches only exact full names
+    /// or exact single-person bilingual variants (never arbitrary substring `contains`).
+    public static func isExactP2PNameMatch(chatName: String, candidateName: String) -> Bool {
+        let a = chatName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = candidateName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        guard !looksLikeMultiPersonGroupName(a), !looksLikeMultiPersonGroupName(b) else { return false }
+        if a.lowercased() == b.lowercased() { return true }
+
+        let variantsA = Set(singlePersonNameVariants(a).map { $0.lowercased() }.filter { $0.count >= 2 })
+        let variantsB = Set(singlePersonNameVariants(b).map { $0.lowercased() }.filter { $0.count >= 2 })
+        return !variantsA.isDisjoint(with: variantsB)
+    }
+
+    private static func loadChatIdCacheFromDisk(from url: URL) -> [String: (chatId: String, chatType: String)] {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([String: CachedChatRef].self, from: data) else {
+            return [:]
+        }
+        var out: [String: (chatId: String, chatType: String)] = [:]
+        for (name, ref) in decoded where !ref.chatId.isEmpty {
+            // Heal legacy corrupted cache entries where a multi-person group name was misbound to a 1v1 P2P chat_id
+            if ref.chatType == "p2p" && looksLikeMultiPersonGroupName(name) {
+                continue
+            }
+            out[name] = (ref.chatId, ref.chatType)
+        }
+        return out
+    }
+
+    private func saveChatIdCacheToDisk() {
+        var payload: [String: CachedChatRef] = [:]
+        let now = Date().timeIntervalSince1970
+        for (name, val) in chatIdCache {
+            payload[name] = CachedChatRef(chatId: val.chatId, chatType: val.chatType, updatedAt: now)
+        }
+        let fm = FileManager.default
+        let dir = chatIdCacheURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try enc.encode(payload)
+            try data.write(to: chatIdCacheURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: chatIdCacheURL.path)
+        } catch {
+            AppLog.error("Failed to save chatIdCache: \(error.localizedDescription)")
+        }
+    }
+
+    /// Pre-warms `chatIdCache` for whitelisted chat names & recently active P2P chats so switching chats skips serial lookups.
+    public func warmChatIdCache(for chatNames: [String]) async {
+        var dirty = false
+        let now = Date().timeIntervalSince1970
+        if p2pCache.isEmpty || (now - p2pCacheTime > 300) {
+            if let list = try? await larkCLI.listP2PChats(pageSize: 100, maxPages: 2) {
+                p2pCache = list
+                p2pCacheTime = now
+                for item in list {
+                    let cleanName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleanName.isEmpty, !item.chatId.isEmpty else { continue }
+                    if chatIdCache[cleanName] == nil {
+                        chatIdCache[cleanName] = (item.chatId, "p2p")
+                        dirty = true
+                    }
+                }
+            }
+        }
+
+        for raw in chatNames {
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !name.hasPrefix("oc_"), !AXTextCleaner.isThreadHeaderTitle(name) else { continue }
+            if let existing = chatIdCache[name],
+               !(existing.chatType == "p2p" && Self.looksLikeMultiPersonGroupName(name)) {
+                continue
+            }
+
+            if let sqlHit = sqliteReader.lookupChat(byName: name) {
+                chatIdCache[name] = sqlHit
+                dirty = true
+                continue
+            }
+
+            if !Self.looksLikeMultiPersonGroupName(name),
+               let p2pMatch = p2pCache.first(where: { Self.isExactP2PNameMatch(chatName: name, candidateName: $0.name) }) {
+                chatIdCache[name] = (p2pMatch.chatId, "p2p")
+                dirty = true
+                continue
+            }
+
+            if let groupHit = try? await larkCLI.searchGroupChat(query: name) {
+                chatIdCache[name] = (groupHit.chatId, "group")
+                dirty = true
+                continue
+            }
+
+            if !Self.looksLikeMultiPersonGroupName(name),
+               let contactHit = try? await larkCLI.searchP2PChatByUserName(query: name) {
+                chatIdCache[name] = (contactHit.chatId, "p2p")
+                dirty = true
+            }
+        }
+
+        if dirty {
+            saveChatIdCacheToDisk()
+        }
+    }
+
+    public func updateConfig(_ config: LarkPredictConfig) {
+        sqliteReader = SQLiteInboxReader(dbPath: config.inboxSqlitePath)
+        larkCLI = LarkCLIClient(binaryPath: config.larkCliPath)
+        ownerProfile = OwnerProfileLoader.load(
+            from: config.feishuConfigPath,
+            contextOverride: config.ownerContextOverride
+        )
+    }
+
+    public func currentOwnerProfile() -> OwnerProfile {
+        ownerProfile
+    }
+
+    public static func isMuted(chatId: String, chatName: String, mutedChats: [String]) -> Bool {
+        matchesChatList(chatId: chatId, chatName: chatName, entries: mutedChats)
+    }
+
+    public static func isChatAllowed(
+        chatId: String,
+        chatName: String,
+        whitelistOnly: Bool,
+        allowedChats: [String],
+        mutedChats: [String]
+    ) -> Bool {
+        if isMuted(chatId: chatId, chatName: chatName, mutedChats: mutedChats) {
+            return false
+        }
+        guard whitelistOnly else {
+            return true
+        }
+        return matchesChatList(chatId: chatId, chatName: chatName, entries: allowedChats)
+    }
+
+    private static func matchesChatList(chatId: String, chatName: String, entries: [String]) -> Bool {
+        let idTrimmed = chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nameLower = chatName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for entry in entries {
+            let e = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !e.isEmpty else { continue }
+            if !idTrimmed.isEmpty && e == idTrimmed { return true }
+            if !nameLower.isEmpty && nameLower.contains(e.lowercased()) { return true }
+        }
+        return false
+    }
+
+    /// Resolves `chatId` strictly from in-memory cache and local SQLite without calling `lark-cli`.
+    public func resolveLocalChatId(chatName: String) -> String {
+        let trimmed = chatName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let cached = chatIdCache[trimmed] {
+            return cached.chatId
+        }
+        if let sqlHit = sqliteReader.lookupChat(byName: trimmed) {
+            chatIdCache[trimmed] = sqlHit
+            return sqlHit.chatId
+        }
+        return ""
+    }
+
+    /// Direct message fetch used for 90s ground-truth telemetry reconciliation (supports both chats and Feishu threads).
+    public func fetchRecentMessagesDirect(
+        chatId: String,
+        threadId: String? = nil,
+        limit: Int = 12
+    ) async -> [ChatMessage] {
+        if let cleanThread = threadId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           cleanThread.hasPrefix("omt_") || cleanThread.hasPrefix("om_") {
+            return (try? await larkCLI.fetchThreadMessages(
+                threadId: cleanThread,
+                limit: limit,
+                ownerSelfId: ownerProfile.selfId
+            )) ?? []
+        }
+        guard !chatId.isEmpty,
+              !chatId.hasPrefix("ax:"),
+              !chatId.hasPrefix("name:"),
+              !chatId.hasPrefix("thread:") else {
+            return []
+        }
+        let sql = sqliteReader.fetchRecentMessages(chatId: chatId, limit: limit)
+        let now = Date().timeIntervalSince1970
+        if !sql.messages.isEmpty && (now - sql.latestTimestamp <= 30.0) {
+            return sql.messages
+        }
+        return (try? await larkCLI.fetchChatMessages(
+            chatId: chatId,
+            limit: limit,
+            ownerSelfId: ownerProfile.selfId
+        )) ?? sql.messages
+    }
+
+    public func addReaction(messageId: String, emojiType: String) async throws -> String {
+        try await larkCLI.addMessageReaction(messageId: messageId, emojiType: emojiType)
+    }
+
+    public func deleteReaction(messageId: String, reactionId: String) async throws {
+        try await larkCLI.deleteMessageReaction(messageId: messageId, reactionId: reactionId)
+    }
+
+    public func fetchMessageReactionsDirect(messageId: String) async -> [MessageReactionRecord] {
+        guard messageId.hasPrefix("om_") else { return [] }
+        return (try? await larkCLI.listMessageReactions(messageId: messageId)) ?? []
+    }
+
+    public func sendOwnerDigest(markdown: String, idempotencyKey: String) async throws {
+        try await larkCLI.sendSelfDigest(
+            userId: ownerProfile.selfId,
+            markdown: markdown,
+            idempotencyKey: idempotencyKey
+        )
+    }
+
+    public func resolveContext(
+        axSnapshot: AXChatSnapshot,
+        forceRefresh: Bool = false,
+        messageLimit: Int = 15
+    ) async -> ResolvedChatContext {
+        let clampedLimit = min(30, max(5, messageLimit))
+        let chatName = axSnapshot.chatName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if axSnapshot.isThread || AXTextCleaner.isThreadHeaderTitle(chatName) {
+            return await resolveThreadContext(
+                axSnapshot: axSnapshot,
+                forceRefresh: forceRefresh,
+                messageLimit: clampedLimit
+            )
+        }
+
+        var resolvedChatId = ""
+        var resolvedChatType = "unknown"
+        var messages: [ChatMessage] = []
+        var sourceParts: [String] = []
+        var usedAXFallback = false
+
+        if !chatName.isEmpty {
+            resolvedChatId = await resolveChatId(chatName: chatName) ?? ""
+            resolvedChatType = chatIdCache[chatName]?.chatType ?? "unknown"
+            if resolvedChatId.hasPrefix("oc_") {
+                lastNonThreadChat = (resolvedChatId, chatName, resolvedChatType, Date().timeIntervalSince1970)
+            }
+        }
+
+        if !resolvedChatId.isEmpty {
+            let sqliteResult = sqliteReader.fetchRecentMessages(chatId: resolvedChatId, limit: clampedLimit)
+            let now = Date().timeIntervalSince1970
+            let isFresh = !sqliteResult.messages.isEmpty && (now - sqliteResult.latestTimestamp <= 60.0)
+            let isRecentFallback = !sqliteResult.messages.isEmpty && (now - sqliteResult.latestTimestamp <= 1800.0)
+
+            if isFresh && !forceRefresh {
+                messages = sqliteResult.messages
+                sourceParts.append("sqlite-fresh")
+            } else {
+                do {
+                    let liveMessages = try await larkCLI.fetchChatMessages(
+                        chatId: resolvedChatId,
+                        limit: clampedLimit,
+                        ownerSelfId: ownerProfile.selfId
+                    )
+                    if !liveMessages.isEmpty {
+                        messages = liveMessages
+                        sourceParts.append("lark-cli")
+                    } else if isRecentFallback {
+                        messages = sqliteResult.messages
+                        sourceParts.append("sqlite-recent")
+                    }
+                } catch is CancellationError {
+                    return ResolvedChatContext(
+                        chatId: resolvedChatId,
+                        chatName: chatName,
+                        messages: [],
+                        lastMessageId: "",
+                        isLastMessageFromSelf: false,
+                        shouldAttachVisualFallback: false,
+                        sourceDescription: "cancelled",
+                        chatType: resolvedChatType,
+                        isOwnerMentioned: false
+                    )
+                } catch {
+                    AppLog.error("ContextProvider lark-cli failed: \(error.localizedDescription)")
+                    if isRecentFallback {
+                        messages = sqliteResult.messages
+                        sourceParts.append("sqlite-fallback")
+                    }
+                }
+            }
+        }
+
+        // If no API/SQLite messages were retrieved, synthesize individual ChatMessage items ONLY from cleaned real AX message lines.
+        // Never feed header signatures, pinned doc tabs, standalone timestamps, or Shift+Enter composer hints into Gemini.
+        let cleanedAXLines = AXTextCleaner.filterRealMessageLines(axSnapshot.visibleMessages, chatName: chatName)
+        if messages.isEmpty {
+            usedAXFallback = true
+            if !cleanedAXLines.isEmpty {
+                sourceParts.append("ax-visible")
+                let recentAX = Array(cleanedAXLines.suffix(12))
+                let baseTs = Date().timeIntervalSince1970
+                let effectiveFallbackChatId = resolvedChatId.isEmpty ? "ax:\(chatName)" : resolvedChatId
+                let lastFpId = "ax-\(axSnapshot.contentFingerprint.hashValue)"
+                messages = recentAX.enumerated().map { idx, line in
+                    let isLast = (idx == recentAX.count - 1)
+                    return ChatMessage(
+                        id: isLast ? lastFpId : "ax-line-\(idx)",
+                        chatId: effectiveFallbackChatId,
+                        senderId: "",
+                        senderName: "",
+                        senderType: "user",
+                        msgType: (isLast && axSnapshot.hasRecentMediaOrCard) ? "image" : "text",
+                        text: line,
+                        createdAt: baseTs - Double(recentAX.count - 1 - idx),
+                        isMediaOrCard: isLast && axSnapshot.hasRecentMediaOrCard
+                    )
+                }
+            } else {
+                sourceParts.append("ax-empty")
+            }
+        }
+
+        let effectiveChatId = resolvedChatId.isEmpty ? "name:\(chatName)" : resolvedChatId
+        let lastMsg = messages.last
+        let lastId = lastMsg?.id ?? axSnapshot.contentFingerprint
+
+        let isSelf: Bool
+        if let lastMsg, !usedAXFallback {
+            isSelf = ownerProfile.isSelf(senderId: lastMsg.senderId, senderName: lastMsg.senderName)
+        } else {
+            isSelf = detectSelfInAXTail(axSnapshot.visibleMessages)
+        }
+
+        let recentSlice = messages.suffix(2)
+        let apiHasMedia = recentSlice.contains(where: { $0.isMediaOrCard })
+        let shouldVisual = axSnapshot.hasRecentMediaOrCard || apiHasMedia || usedAXFallback
+
+        let sourceDesc = sourceParts.isEmpty ? "empty" : sourceParts.joined(separator: "+")
+        AppLog.info("ContextProvider source=\(sourceDesc) count=\(messages.count) isSelf=\(isSelf)")
+
+        let ownerMentioned = detectOwnerMentioned(messages: messages, axLines: axSnapshot.visibleMessages)
+
+        return ResolvedChatContext(
+            chatId: effectiveChatId,
+            chatName: chatName,
+            messages: messages,
+            lastMessageId: lastId,
+            isLastMessageFromSelf: isSelf,
+            shouldAttachVisualFallback: shouldVisual,
+            sourceDescription: sourceDesc,
+            chatType: resolvedChatType,
+            isOwnerMentioned: ownerMentioned
+        )
+    }
+
+    /// Ranks thread search hits against visible AX thread lines and optional parent chat ID.
+    public static func selectBestThreadSearchHit(
+        _ hits: [ThreadSearchHit],
+        visibleLines: [String],
+        preferredChatId: String? = nil
+    ) -> ThreadSearchHit? {
+        guard !hits.isEmpty else { return nil }
+        let cleanVisible = visibleLines
+            .map { AXTextCleaner.stripInvisible($0) }
+            .filter { $0.count >= 4 }
+
+        var scored: [(hit: ThreadSearchHit, score: Int)] = []
+        for hit in hits {
+            var score = 0
+            if let preferredChatId, !preferredChatId.isEmpty, hit.chatId == preferredChatId {
+                score += 50
+            }
+            let hitBody = AXTextCleaner.stripInvisible(hit.text)
+            if !hitBody.isEmpty {
+                let hitNorm = ReplyScopeClassifier.normalizeForSimilarity(hitBody)
+                var overlapBonus = 0
+                for line in cleanVisible {
+                    let lineNorm = ReplyScopeClassifier.normalizeForSimilarity(line)
+                    guard lineNorm.count >= 4 else { continue }
+                    if hitNorm.contains(lineNorm) || lineNorm.contains(hitNorm) {
+                        overlapBonus = max(overlapBonus, 40)
+                    } else {
+                        let sim = ReplyScopeClassifier.textSimilarity(hitBody, line)
+                        if sim >= 0.45 {
+                            overlapBonus = max(overlapBonus, Int((sim * 40.0).rounded()))
+                        }
+                    }
+                }
+                score += overlapBonus
+            }
+            scored.append((hit, score))
+        }
+
+        scored.sort { lhs, rhs in
+            if lhs.score != rhs.score {
+                return lhs.score > rhs.score
+            }
+            return lhs.hit.createdAt > rhs.hit.createdAt
+        }
+        return scored.first?.hit
+    }
+
+    private func resolveThreadContext(
+        axSnapshot: AXChatSnapshot,
+        forceRefresh: Bool,
+        messageLimit: Int
+    ) async -> ResolvedChatContext {
+        let cleanedAXLines = AXTextCleaner.filterRealMessageLines(axSnapshot.visibleMessages, chatName: axSnapshot.chatName)
+        var parentChatName = axSnapshot.parentChatName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parentChatId = ""
+        var parentChatType = "group"
+        var resolvedThreadId = ""
+        var sourceParts: [String] = []
+
+        if !parentChatName.isEmpty && !AXTextCleaner.isThreadHeaderTitle(parentChatName) {
+            parentChatId = await resolveChatId(chatName: parentChatName) ?? ""
+            if let cachedRef = chatIdCache[parentChatName] {
+                parentChatType = cachedRef.chatType
+            }
+        }
+
+        let now = Date().timeIntervalSince1970
+        let strictParentId = parentChatId
+        let softParentHintId: String? = !parentChatId.isEmpty
+            ? parentChatId
+            : ((lastNonThreadChat != nil && now - lastNonThreadChat!.updatedAt <= 900) ? lastNonThreadChat?.chatId : nil)
+
+        // 1. 0ms local anchor cache lookup across recently active threads
+        if let cachedMatch = matchCachedThread(visibleLines: cleanedAXLines, requiredParentChatId: strictParentId, now: now) {
+            resolvedThreadId = cachedMatch.threadId
+            if parentChatId.isEmpty { parentChatId = cachedMatch.parentChatId }
+            if parentChatName.isEmpty { parentChatName = cachedMatch.parentChatName }
+            parentChatType = cachedMatch.parentChatType
+            sourceParts.append("thread-cache")
+        }
+
+        // 2. Discover `thread_id` (`omt_...`) via `lark-cli im +messages-search`
+        if resolvedThreadId.isEmpty {
+            let queries = AXTextCleaner.selectThreadSearchQueries(from: cleanedAXLines, owner: ownerProfile)
+            for q in queries {
+                if Task.isCancelled {
+                    return cancelledThreadContext(parentChatName: parentChatName)
+                }
+                do {
+                    var hits: [ThreadSearchHit] = []
+                    if !strictParentId.isEmpty {
+                        hits = try await larkCLI.searchMessagesForThread(query: q, chatId: strictParentId, limit: 8)
+                    }
+                    if hits.isEmpty {
+                        hits = try await larkCLI.searchMessagesForThread(query: q, chatId: nil, limit: 10)
+                    }
+                    if let best = Self.selectBestThreadSearchHit(
+                        hits,
+                        visibleLines: cleanedAXLines,
+                        preferredChatId: softParentHintId
+                    ) {
+                        resolvedThreadId = best.threadId
+                        if parentChatId.isEmpty { parentChatId = best.chatId }
+                        if parentChatName.isEmpty { parentChatName = best.chatName }
+                        if !best.chatType.isEmpty { parentChatType = best.chatType }
+                        break
+                    }
+                } catch is CancellationError {
+                    return cancelledThreadContext(parentChatName: parentChatName)
+                } catch {
+                    AppLog.error("ContextProvider thread search failed: \(error.localizedDescription)")
+                }
+            }
+        }
+
+        // 3. Fallback for brand-new unindexed threads when parent chat ID is known: scan recent chat messages for `thread_id`
+        if resolvedThreadId.isEmpty, let candidateChatId = softParentHintId, candidateChatId.hasPrefix("oc_") {
+            do {
+                let parentMsgs = try await larkCLI.fetchChatMessages(
+                    chatId: candidateChatId,
+                    limit: 20,
+                    ownerSelfId: ownerProfile.selfId,
+                    includeReactions: false
+                )
+                let threadedHits: [ThreadSearchHit] = parentMsgs.compactMap { m in
+                    guard let tid = m.threadId, tid.hasPrefix("omt_") || tid.hasPrefix("om_") else { return nil }
+                    return ThreadSearchHit(
+                        messageId: m.id,
+                        chatId: candidateChatId,
+                        chatName: parentChatName.isEmpty ? (lastNonThreadChat?.chatName ?? "") : parentChatName,
+                        chatType: parentChatType,
+                        threadId: tid,
+                        text: m.text,
+                        createdAt: m.createdAt
+                    )
+                }
+                if let best = Self.selectBestThreadSearchHit(
+                    threadedHits,
+                    visibleLines: cleanedAXLines,
+                    preferredChatId: candidateChatId
+                ) {
+                    resolvedThreadId = best.threadId
+                    if parentChatId.isEmpty { parentChatId = best.chatId }
+                    if parentChatName.isEmpty { parentChatName = best.chatName }
+                }
+            } catch is CancellationError {
+                return cancelledThreadContext(parentChatName: parentChatName)
+            } catch {
+                AppLog.error("ContextProvider parent-chat thread fallback failed: \(error.localizedDescription)")
+            }
+        }
+
+        // 4. Fetch full chronological thread messages (root + replies + reactions + real `om_` IDs)
+        var messages: [ChatMessage] = []
+        var usedAXFallback = false
+        if !resolvedThreadId.isEmpty {
+            do {
+                let threadMsgs = try await larkCLI.fetchThreadMessages(
+                    threadId: resolvedThreadId,
+                    limit: messageLimit,
+                    ownerSelfId: ownerProfile.selfId
+                )
+                if !threadMsgs.isEmpty {
+                    messages = threadMsgs
+                    sourceParts.append("lark-cli-thread")
+                    if parentChatId.isEmpty, let firstChatId = threadMsgs.last?.chatId, firstChatId.hasPrefix("oc_") {
+                        parentChatId = firstChatId
+                    }
+                    if !parentChatName.isEmpty && parentChatId.hasPrefix("oc_") && chatIdCache[parentChatName] == nil {
+                        chatIdCache[parentChatName] = (parentChatId, parentChatType)
+                        saveChatIdCacheToDisk()
+                    }
+                    let anchorSnippets = (threadMsgs.map(\.text) + cleanedAXLines)
+                        .map { AXTextCleaner.stripInvisible($0) }
+                        .filter { $0.count >= 4 }
+                    rememberCachedThread(
+                        CachedThreadRef(
+                            threadId: resolvedThreadId,
+                            parentChatId: parentChatId,
+                            parentChatName: parentChatName,
+                            parentChatType: parentChatType,
+                            snippets: Array(anchorSnippets.suffix(24)),
+                            updatedAt: Date().timeIntervalSince1970
+                        )
+                    )
+                }
+            } catch is CancellationError {
+                return cancelledThreadContext(parentChatName: parentChatName)
+            } catch {
+                AppLog.error("ContextProvider fetchThreadMessages failed threadId=\(resolvedThreadId): \(error.localizedDescription)")
+            }
+        }
+
+        let displayChatName = parentChatName.isEmpty ? "Thread" : "\(parentChatName) · 话题"
+        if messages.isEmpty {
+            usedAXFallback = true
+            if !cleanedAXLines.isEmpty {
+                sourceParts.append("ax-visible-thread")
+                let recentAX = Array(cleanedAXLines.suffix(12))
+                let baseTs = Date().timeIntervalSince1970
+                let effectiveFallbackChatId = parentChatId.isEmpty ? "thread:\(displayChatName)" : parentChatId
+                let lastFpId = "ax-\(axSnapshot.contentFingerprint.hashValue)"
+                messages = recentAX.enumerated().map { idx, line in
+                    let isLast = (idx == recentAX.count - 1)
+                    return ChatMessage(
+                        id: isLast ? lastFpId : "ax-thread-line-\(idx)",
+                        chatId: effectiveFallbackChatId,
+                        senderId: "",
+                        senderName: "",
+                        senderType: "user",
+                        msgType: (isLast && axSnapshot.hasRecentMediaOrCard) ? "image" : "text",
+                        text: line,
+                        createdAt: baseTs - Double(recentAX.count - 1 - idx),
+                        isMediaOrCard: isLast && axSnapshot.hasRecentMediaOrCard,
+                        threadId: resolvedThreadId.isEmpty ? nil : resolvedThreadId
+                    )
+                }
+            } else {
+                sourceParts.append("ax-empty-thread")
+            }
+        }
+
+        let effectiveChatId = !parentChatId.isEmpty
+            ? parentChatId
+            : (resolvedThreadId.isEmpty ? "thread:\(displayChatName)" : "thread:\(resolvedThreadId)")
+        let lastMsg = messages.last
+        let lastId = lastMsg?.id ?? axSnapshot.contentFingerprint
+
+        let isSelf: Bool
+        if let lastMsg, !usedAXFallback {
+            isSelf = ownerProfile.isSelf(senderId: lastMsg.senderId, senderName: lastMsg.senderName)
+        } else {
+            isSelf = detectSelfInAXTail(axSnapshot.visibleMessages)
+        }
+
+        let recentSlice = messages.suffix(2)
+        let apiHasMedia = recentSlice.contains(where: { $0.isMediaOrCard })
+        let shouldVisual = axSnapshot.hasRecentMediaOrCard || apiHasMedia || usedAXFallback
+
+        let sourceDesc = sourceParts.isEmpty ? "thread-empty" : sourceParts.joined(separator: "+")
+        AppLog.info("ContextProvider thread source=\(sourceDesc) threadId=\(resolvedThreadId.isEmpty ? "none" : resolvedThreadId) count=\(messages.count) isSelf=\(isSelf)")
+
+        let ownerMentioned = detectOwnerMentioned(messages: messages, axLines: axSnapshot.visibleMessages)
+        return ResolvedChatContext(
+            chatId: effectiveChatId,
+            chatName: displayChatName,
+            messages: messages,
+            lastMessageId: lastId,
+            isLastMessageFromSelf: isSelf,
+            shouldAttachVisualFallback: shouldVisual,
+            sourceDescription: sourceDesc,
+            chatType: "thread",
+            isOwnerMentioned: ownerMentioned,
+            threadId: resolvedThreadId.isEmpty ? nil : resolvedThreadId,
+            parentChatName: parentChatName
+        )
+    }
+
+    private func cancelledThreadContext(parentChatName: String) -> ResolvedChatContext {
+        ResolvedChatContext(
+            chatId: "",
+            chatName: parentChatName.isEmpty ? "Thread" : "\(parentChatName) · 话题",
+            messages: [],
+            lastMessageId: "",
+            isLastMessageFromSelf: false,
+            shouldAttachVisualFallback: false,
+            sourceDescription: "cancelled",
+            chatType: "thread",
+            isOwnerMentioned: false,
+            threadId: nil,
+            parentChatName: parentChatName
+        )
+    }
+
+    private func matchCachedThread(
+        visibleLines: [String],
+        requiredParentChatId: String,
+        now: TimeInterval
+    ) -> CachedThreadRef? {
+        let cleanVisible = visibleLines
+            .map { ReplyScopeClassifier.normalizeForSimilarity($0) }
+            .filter { $0.count >= 4 }
+        guard !cleanVisible.isEmpty else { return nil }
+
+        for ref in cachedThreads {
+            if now - ref.updatedAt > 1800 { continue }
+            if !requiredParentChatId.isEmpty && !ref.parentChatId.isEmpty && ref.parentChatId != requiredParentChatId {
+                continue
+            }
+            for snippet in ref.snippets {
+                let sn = ReplyScopeClassifier.normalizeForSimilarity(snippet)
+                guard sn.count >= 4 else { continue }
+                for vis in cleanVisible {
+                    if sn.contains(vis) || vis.contains(sn) || ReplyScopeClassifier.textSimilarity(sn, vis) >= 0.65 {
+                        return ref
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func rememberCachedThread(_ ref: CachedThreadRef) {
+        cachedThreads.removeAll { $0.threadId == ref.threadId }
+        cachedThreads.insert(ref, at: 0)
+        if cachedThreads.count > 24 {
+            cachedThreads = Array(cachedThreads.prefix(24))
+        }
+    }
+
+    private func detectOwnerMentioned(messages: [ChatMessage], axLines: [String]) -> Bool {
+        var needles = ["@所有人", "@All", "@all"]
+        if !ownerProfile.selfName.isEmpty {
+            needles.append("@\(ownerProfile.selfName)")
+        }
+        for alias in ownerProfile.selfAliases where !alias.isEmpty {
+            needles.append("@\(alias)")
+        }
+        let recentTexts = messages.suffix(3).map(\.text) + Array(axLines.suffix(4))
+        for text in recentTexts {
+            let lower = text.lowercased()
+            for needle in needles where lower.contains(needle.lowercased()) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func resolveChatId(chatName: String) async -> String? {
+        if let cached = chatIdCache[chatName] {
+            if !(cached.chatType == "p2p" && Self.looksLikeMultiPersonGroupName(chatName)) {
+                return cached.chatId
+            }
+            chatIdCache.removeValue(forKey: chatName)
+        }
+        if let sqlHit = sqliteReader.lookupChat(byName: chatName) {
+            chatIdCache[chatName] = sqlHit
+            saveChatIdCacheToDisk()
+            return sqlHit.chatId
+        }
+
+        let isMultiPerson = Self.looksLikeMultiPersonGroupName(chatName)
+        let now = Date().timeIntervalSince1970
+        let needP2PRefresh = !isMultiPerson && (p2pCache.isEmpty || (now - p2pCacheTime > 120))
+        async let groupTask = try? larkCLI.searchGroupChat(query: chatName)
+        async let p2pTask: [(chatId: String, name: String)]? = needP2PRefresh
+            ? (try? larkCLI.listP2PChats(pageSize: 100, maxPages: 1))
+            : nil
+
+        let groupHit = await groupTask
+        let refreshedP2P = await p2pTask
+
+        var dirty = false
+        if let refreshedP2P {
+            p2pCache = refreshedP2P
+            p2pCacheTime = Date().timeIntervalSince1970
+            for item in refreshedP2P {
+                let cleanName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanName.isEmpty, !item.chatId.isEmpty else { continue }
+                if chatIdCache[cleanName] == nil {
+                    chatIdCache[cleanName] = (item.chatId, "p2p")
+                    dirty = true
+                }
+            }
+        }
+
+        if let groupHit {
+            chatIdCache[chatName] = (groupHit.chatId, "group")
+            saveChatIdCacheToDisk()
+            return groupHit.chatId
+        }
+
+        if !isMultiPerson {
+            if let p2pMatch = p2pCache.first(where: { Self.isExactP2PNameMatch(chatName: chatName, candidateName: $0.name) }) {
+                chatIdCache[chatName] = (p2pMatch.chatId, "p2p")
+                saveChatIdCacheToDisk()
+                return p2pMatch.chatId
+            }
+            // Direct contact lookup fallback: resolves any chatted colleague's `p2p_chat_id` even beyond top-100 active DMs
+            if let contactHit = try? await larkCLI.searchP2PChatByUserName(query: chatName) {
+                chatIdCache[chatName] = (contactHit.chatId, "p2p")
+                saveChatIdCacheToDisk()
+                return contactHit.chatId
+            }
+        }
+
+        if dirty {
+            saveChatIdCacheToDisk()
+        }
+        AppLog.error("ContextProvider resolveChatId miss chatNameLen=\(chatName.count) multiPerson=\(isMultiPerson)")
+        return nil
+    }
+
+    private func detectSelfInAXTail(_ lines: [String]) -> Bool {
+        // Look at the last few lines to see if the final message header belongs to self
+        let recent = Array(lines.suffix(5))
+        for line in recent {
+            if ownerProfile.isSelf(senderId: "", senderName: line) {
+                // Only treat as self-last if it isn't an @mention line like "@Alex"
+                if !line.hasPrefix("@") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}

@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>浮窗别挡最后一条消息 · 可点 Demo</title>
+<style>
+:root{
+  --paper:#F6F4EE;
+  --panel:#FBF9F5;
+  --hairline:#DDD7CB;
+  --line2:#BEB8AD;
+  --ink:#111111;
+  --ink2:#333333;
+  --weak:#777777;
+  --pass:#3F6A4F;
+  --warn:#9C6B21;
+  --fail:#A63D32;
+  --lark-border:#DEE0E3;
+  --lark-side:#F2F3F5;
+  --lark-text:#1F2329;
+  --self:#D2E3FF;
+  --composer-line:#E2E3E1;
+  --placeholder:#8F959E;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:var(--paper);
+  color:var(--ink);
+  font-family:"PingFang SC","Microsoft YaHei UI",system-ui,sans-serif;
+  overflow-x:hidden;
+}
+button{font:inherit}
+.page{width:min(1200px,calc(100vw - 32px));margin:0 auto;padding:24px 0 40px}
+h1{font-size:20px;line-height:28px;font-weight:600;margin:0}
+.subtitle{font-size:13px;line-height:20px;color:var(--ink2);margin:4px 0 16px}
+.controls{
+  background:var(--panel);
+  border:1px solid var(--hairline);
+  border-radius:8px;
+  padding:12px;
+  display:flex;
+  flex-wrap:wrap;
+  gap:12px 16px;
+  align-items:flex-start;
+}
+.control-group{display:flex;align-items:flex-start;gap:8px;min-height:32px}
+.group-label{
+  font-family:ui-monospace,"SF Mono",Consolas,monospace;
+  font-size:12px;line-height:32px;color:var(--weak);white-space:nowrap;
+}
+.segmented{display:flex;border:1px solid var(--line2);border-radius:8px;overflow:hidden;background:var(--paper)}
+.segmented button{
+  border:0;border-right:1px solid var(--hairline);background:transparent;color:var(--ink2);
+  min-height:32px;padding:6px 10px;font-size:12px;line-height:20px;cursor:pointer;white-space:nowrap;
+}
+.segmented button:last-child{border-right:0}
+.segmented button.selected{background:var(--ink);color:var(--paper);font-weight:600}
+.mode-note{font-size:12px;line-height:18px;color:var(--weak);margin-top:4px}
+.reset-btn{
+  margin-left:auto;border:0;background:transparent;color:var(--ink2);font-size:13px;line-height:32px;
+  cursor:pointer;padding:0 4px;text-decoration:underline;text-underline-offset:3px;
+}
+.stage-wrap{margin-top:16px;width:100%}
+.verdict-panel{background:var(--panel);border:1px solid var(--hairline);border-radius:8px;padding:12px 16px;margin-top:16px}
+.verdict-row{display:flex;gap:32px;align-items:center}
+.verdict-item{display:flex;align-items:center;gap:8px}
+.verdict-label{font-family:ui-monospace,"SF Mono",Consolas,monospace;font-size:12px;line-height:18px;color:var(--weak)}
+.mode-control-row{display:flex;gap:8px;align-items:flex-start}
+.tabhint-label{font-weight:600;margin-right:4px}
+.stage{position:relative;width:100%;overflow:visible}
+.scale-holder{position:absolute;left:0;top:0;transform-origin:0 0}
+.status-line{min-height:24px;font-size:13px;line-height:24px;color:var(--ink2);margin:8px 0 12px}
+.judge{
+  display:grid;grid-template-columns:1fr 1fr;gap:0;
+  background:var(--panel);border:1px solid var(--hairline);border-radius:8px;overflow:hidden;
+}
+.judge-section{padding:16px;border-right:1px solid var(--hairline)}
+.judge-section:last-child{border-right:0}
+.judge-heading{font-family:ui-monospace,"SF Mono",Consolas,monospace;font-size:12px;line-height:18px;color:var(--weak);margin-bottom:8px}
+.verdict{display:flex;align-items:center;gap:8px;font-size:16px;line-height:24px;font-weight:600}
+.verdict-dot{width:8px;height:8px;border-radius:50%;background:var(--weak);flex:0 0 auto}
+.verdict.collapsed{color:var(--weak)}.verdict.collapsed .verdict-dot{background:var(--weak)}
+.verdict.pass{color:var(--pass)}.verdict.pass .verdict-dot{background:var(--pass)}
+.verdict.warn{color:var(--warn)}.verdict.warn .verdict-dot{background:var(--warn)}
+.verdict.fail{color:var(--fail)}.verdict.fail .verdict-dot{background:var(--fail)}
+.one-liner{font-size:13px;line-height:20px;color:var(--ink2);margin:8px 0 0}
+.judge ul{margin:0;padding-left:18px;color:var(--ink2);font-size:13px;line-height:22px}
+.judge li{margin:2px 0}
+
+/* 飞书窗口仿真：固定像素，仅由外层 scale 缩放 */
+.lark-window{
+  height:560px;background:#fff;border:0;outline:1px solid var(--lark-border);outline-offset:-1px;border-radius:10px;
+  display:flex;overflow:visible;position:relative;
+}
+.sidebar{width:194px;flex:0 0 194px;background:var(--lark-side);border-right:1px solid var(--lark-border);padding:16px 12px;border-radius:10px 0 0 10px}
+.skel{height:34px;border-radius:6px;margin-bottom:8px;position:relative}
+.skel:before{content:"";position:absolute;left:8px;top:8px;width:18px;height:18px;border-radius:50%;background:#D8DBE0}
+.skel:after{content:"";position:absolute;left:34px;top:12px;width:104px;height:10px;border-radius:5px;background:#DDE0E5}
+.chat-pane{position:relative;flex:0 0 auto;background:#fff;border-radius:0 10px 10px 0;overflow:visible}
+.pane-header{height:60px;border-bottom:1px solid var(--lark-border);display:flex;align-items:center;padding:0 20px;position:relative;z-index:1}
+.avatar,.msg-avatar{width:32px;height:32px;border-radius:50%;background:#B9C7DD;color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;flex:0 0 32px}
+.header-name{font-size:15px;line-height:22px;font-weight:600;color:var(--lark-text);margin-left:10px}
+.header-tabs{position:absolute;left:64px;bottom:0;display:flex;gap:18px;font-size:12px;color:var(--weak);height:24px;align-items:end}
+.messages{
+  position:absolute;left:0;right:0;top:60px;bottom:95px;overflow:hidden;
+  display:flex;flex-direction:column;justify-content:flex-end;padding:0 0 0 20px;z-index:1;
+}
+.msg-row{display:flex;align-items:flex-start;width:100%;position:relative}
+.msg-row.gap-same{margin-bottom:4px}.msg-row.gap-change{margin-bottom:16px}.msg-row:last-child{margin-bottom:0}
+.msg-avatar.invisible{visibility:hidden}
+.bubble-wrap{position:relative;margin-left:12px;max-width:calc(100% - 104px)}
+.bubble{
+  display:inline-block;max-width:560px;padding:9px 12px;border-radius:8px;color:var(--lark-text);
+  font-size:14px;line-height:22px;white-space:pre-wrap;word-break:break-word;position:relative;
+}
+.bubble.other{background:var(--lark-side)}
+.bubble.self{background:var(--self)}
+.bubble.image{padding:0;width:220px;height:150px;background:#E6E1D7;display:flex;align-items:center;justify-content:center}
+.bubble.image svg{width:38px;height:38px;stroke:#8A857B;fill:none;stroke-width:1.5}
+.read-receipt{position:absolute;right:-22px;top:50%;transform:translateY(-50%);width:14px;height:14px;border:1.5px solid #8F959E;border-radius:50%}
+.bubble.blocked-last{outline:1px solid var(--fail)}
+.bubble.blocked-other{outline:1px solid var(--warn)}
+.composer-box{
+  position:absolute;left:20px;right:18px;bottom:28px;height:48px;background:#fff;border:1px solid var(--composer-line);border-radius:8px;z-index:2;
+}
+.composer-input{
+  position:absolute;left:13px;top:13px;height:22px;width:calc(100% - 250px);border:0;outline:0;padding:0;background:transparent;
+  font-size:14px;line-height:22px;color:var(--lark-text);font-family:inherit;z-index:1;
+}
+.composer-input::placeholder{color:var(--placeholder)}
+.toolbar{position:absolute;right:10px;top:12px;height:24px;width:220px;display:flex;justify-content:flex-end;align-items:center;z-index:1}
+.tool{width:30px;height:24px;border:0;background:transparent;color:#8F959E;display:flex;align-items:center;justify-content:center;padding:0;cursor:default}
+.tool svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.tool.send{cursor:pointer;color:#646A73}
+.composer-hint{position:absolute;right:18px;top:535px;font-size:11px;line-height:14px;color:#B5BABF;z-index:1}
+.mirror{position:absolute;visibility:hidden;white-space:pre;font-size:14px;line-height:22px;left:0;top:0;font-family:inherit}
+
+/* 浮窗本体 */
+.fw{position:absolute;z-index:20;display:flex;align-items:flex-start;gap:8px;white-space:nowrap;left:0;top:0}
+.fw.hidden{display:none}
+.fw-cluster{display:flex;align-items:center;height:100%;box-sizing:border-box}
+.fw.mac .fw-cluster,.fw.mac .loading-pill{
+  background:rgba(251,249,245,.78);backdrop-filter:blur(18px) saturate(1.4);-webkit-backdrop-filter:blur(18px) saturate(1.4);
+  border:1px solid rgba(17,17,17,.10);box-shadow:inset 0 0 0 1px rgba(255,255,255,.65),0 4px 14px rgba(17,17,17,.10);
+  border-radius:999px;padding:4px 5px;
+}
+.fw.mac.slim .fw-cluster,.fw.mac.slim .loading-pill{padding:1px 4px;box-shadow:inset 0 0 0 1px rgba(255,255,255,.65),0 1px 4px rgba(17,17,17,.08)}
+.fw.mac.inbox .fw-cluster,.fw.mac.inbox .loading-pill{box-shadow:inset 0 0 0 1px rgba(255,255,255,.65);padding:2.5px 5px}
+.fw.std.mac{height:35px}.fw.slim.mac{height:24px}.fw.inbox{height:32px}
+.fw.std.win{height:45px}.fw.slim.win{height:26px}
+.fw.win .suggest-shell{
+  height:100%;display:flex;align-items:center;background:var(--paper);border:1.25px solid var(--ink);border-radius:19px;
+  padding:7px 12px;box-shadow:0 2px 11px rgba(0,0,0,.16);gap:5px;box-sizing:border-box;
+}
+.fw.win.slim .suggest-shell{padding:1.5px 5px}
+.fw.win.inbox .suggest-shell{padding:3px 8px;box-shadow:none}
+.fw.win .action-shell{
+  height:100%;display:flex;align-items:center;background:var(--paper);border:1.25px solid var(--ink);border-radius:19px;
+  padding:4px;box-shadow:0 2px 11px rgba(0,0,0,.16);box-sizing:border-box;gap:2px;
+}
+.fw.win.slim .action-shell{padding:1px}.fw.win.inbox .action-shell{box-shadow:none}
+.fw.win .sug-item{background:var(--panel);border:1px solid var(--ink2);border-radius:14px;padding:4.5px 11px 4.5px 8px}
+.fw.win.slim .sug-item{padding:.5px 9px .5px 6px}
+.fw.win.inbox .sug-item{padding:2px 10px 2px 7px}
+.emoji-cluster{gap:3px}
+.emoji-btn{border:0;background:transparent;font-size:15px;line-height:20px;padding:0 3px;cursor:pointer}
+.sug-item{border:0;background:transparent;display:flex;align-items:center;padding:4px 10px;cursor:pointer;color:var(--ink);min-width:0}
+.fw.mac.slim .sug-item{padding:1.5px 9px}.fw.mac.inbox .sug-item{padding:4px 9px}
+.fw.mac .vsep{width:1px;height:15px;background:rgba(17,17,17,.12);flex:0 0 1px}
+.keycap{font-family:ui-monospace,"SF Mono",Consolas,monospace;font-size:10px;line-height:14px;font-weight:600;border-radius:4px;padding:1px 4px;margin-right:5px;flex:0 0 auto}
+.fw.mac .keycap{background:rgba(230,225,215,.85);color:var(--ink2)}
+.fw.win .keycap{font-family:Consolas,monospace;background:#E6E1D7;color:var(--ink)}
+.intent{font-size:10.5px;line-height:15px;color:var(--weak);margin-right:5px;flex:0 0 auto}
+.fw.win .intent{font-size:11px}
+.intent-sep{width:1px;height:12px;background:rgba(17,17,17,.18);margin-right:5px;flex:0 0 1px}
+.sug-text{font-size:12.5px;line-height:17px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block;vertical-align:middle}
+.fw.mac .sug-text{max-width:220px}.fw.win .sug-text{max-width:232px}
+.sug-item:hover{background:var(--ink);border-radius:10px}
+.fw.win .sug-item:hover{border-color:var(--ink)}
+.sug-item:hover .sug-text,.sug-item:hover .intent{color:var(--paper)}
+.sug-item:hover .keycap{background:rgba(246,244,238,.28);color:var(--paper)}
+.sug-item:hover .intent-sep{background:rgba(246,244,238,.35)}
+.sug-item.truncated:hover .sug-text{max-width:none !important}
+.fw.hide-intent .intent,.fw.hide-intent .intent-sep{display:none}
+.fw.compact .emoji-cluster,.fw.compact .regen{display:none}
+.action-btn{width:22px;height:22px;border:0;border-radius:50%;background:transparent;color:var(--ink2);font-size:15px;line-height:20px;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
+.fw.win .action-btn{width:26px;height:26px}
+.fw.slim .action-btn{width:20px;height:20px}
+.action-btn:hover{background:var(--ink);color:var(--paper)}
+.loading-pill{display:flex;align-items:center;height:100%;box-sizing:border-box;color:var(--ink2);font-size:12px;line-height:16px;padding-right:10px}
+.fw.win .loading-pill{background:var(--paper);border:1.25px solid var(--ink);border-radius:19px;padding:0 12px;box-shadow:0 2px 11px rgba(0,0,0,.16)}
+.dot{width:5px;height:5px;border-radius:50%;background:#AAA59C;margin-right:4px;animation:dotpulse 1s infinite}
+.dot:nth-child(2){animation-delay:.15s}.dot:nth-child(3){animation-delay:.3s}
+.loading-text{margin-left:2px}
+.send-hint{width:11px;height:11px;margin:0 5px;flex:0 0 auto;color:var(--ink2);display:flex;align-items:center;justify-content:center}
+.send-hint svg{width:11px;height:11px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+@keyframes dotpulse{0%,100%{opacity:.35}50%{opacity:1}}
+.tabhint{
+  position:absolute;z-index:22;height:28px;display:none;align-items:center;white-space:nowrap;border-radius:999px;padding:3px 9px;
+  background:rgba(251,249,245,.82);backdrop-filter:blur(18px) saturate(1.4);border:1px solid rgba(17,17,17,.10);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.65),0 2px 9px rgba(17,17,17,.10);cursor:pointer;color:var(--ink);font-size:12.5px;line-height:20px;
+}
+.tabhint .keycap{margin-right:6px;background:rgba(230,225,215,.9)}
+@media (max-width:900px){.judge{grid-template-columns:1fr}.judge-section{border-right:0;border-bottom:1px solid var(--hairline)}.judge-section:last-child{border-bottom:0}.verdict-row{flex-direction:column;align-items:flex-start;gap:8px}}
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>浮窗别挡最后一条消息 · 可点 Demo</h1>
+  <div class="subtitle">上面切方案，下面是按真实尺寸模拟的飞书聊天窗。可以真的点建议、打字、按 Enter。</div>
+
+  <div class="controls" id="controls">
+    <div class="control-group"><div class="group-label">浮窗放哪</div><div class="segmented" data-group="plan">
+      <button data-value="now">现在（会挡）</button><button data-value="a" class="selected">A · 瘦身贴缝（推荐）</button><button data-value="b">B · 住进输入框</button><button data-value="c">C · 放到输入框下面</button>
+    </div></div>
+    <div class="control-group"><div class="group-label">对方最后一条</div><div class="segmented" data-group="round">
+      <button data-value="0" class="selected">短句</button><button data-value="1">长段落</button><button data-value="2">图片</button>
+    </div></div>
+    <div class="control-group"><div class="group-label">聊天区</div><div class="segmented" data-group="width">
+      <button data-value="wide" class="selected">宽</button><button data-value="narrow">窄</button>
+    </div></div>
+    <div class="control-group"><div class="group-label">外观</div><div class="segmented" data-group="skin">
+      <button data-value="mac" class="selected">Mac</button><button data-value="win">Windows</button>
+    </div></div>
+    <div class="control-group"><div><div class="mode-control-row"><div class="group-label">点了建议之后</div><div class="segmented" data-group="mode">
+      <button data-value="fill" class="selected">先填入，自己按 Enter 发（默认）</button><button data-value="send">立即发送</button>
+    </div></div><div class="mode-note">立即发送时，按住 ⇧ 再点 = 这次只填入、不发送。演示里快捷键用 ⌥/Alt + 1 / 2 / 3。</div></div></div>
+    <button class="reset-btn" id="resetBtn">重来</button>
+  </div>
+
+  <div class="verdict-panel" id="verdictPanel">
+    <div class="verdict-row">
+      <div class="verdict-item"><span class="verdict-label">消息</span><div class="verdict" id="msgVerdict"><span class="verdict-dot"></span><span id="msgVerdictText">没有挡住任何消息</span></div></div>
+      <div class="verdict-item"><span class="verdict-label">输入框</span><div class="verdict" id="inputVerdict"><span class="verdict-dot"></span><span id="inputVerdictText">没挡输入框</span></div></div>
+    </div>
+    <div class="one-liner" id="oneLiner"></div>
+  </div>
+
+  <div class="stage-wrap"><div class="stage" id="stage"><div class="scale-holder" id="scaleHolder">
+    <div class="lark-window" id="larkWindow">
+      <aside class="sidebar"><div class="skel"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div></aside>
+      <main class="chat-pane" id="pane">
+        <header class="pane-header"><div class="avatar">陈</div><div class="header-name">陈一鸣</div><div class="header-tabs"><span>消息</span><span>云文档</span></div></header>
+        <section class="messages" id="messages"></section>
+        <div class="composer-box" id="composerBox">
+          <input class="composer-input" id="composerInput" placeholder="发送给 陈一鸣" autocomplete="off">
+          <div class="toolbar" id="toolbar">
+            <span class="tool" title="字体"><svg viewBox="0 0 20 20"><path d="M5 15 9 5h2l4 10M6.7 11.5h6.6"/></svg></span>
+            <span class="tool" title="表情"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><path d="M7 12c1 1.2 5 1.2 6 0M7.2 8h.1M12.7 8h.1"/></svg></span>
+            <span class="tool" title="@"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="3"/><path d="M13 10v2c1.8.5 3-.5 3-2.5 0-3-2.5-5.5-6-5.5S4 6.8 4 10s2.5 6 6 6c1.4 0 2.5-.3 3.4-.9"/></svg></span>
+            <span class="tool" title="剪刀"><svg viewBox="0 0 20 20"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="14" r="2"/><path d="M7.7 7.4 16 15M7.7 12.6 16 5"/></svg></span>
+            <span class="tool" title="加号"><svg viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></svg></span>
+            <span class="tool" title="展开"><svg viewBox="0 0 20 20"><path d="M7 3h10v10M17 3 9 11M13 17H3V7M3 17l8-8"/></svg></span>
+            <button class="tool send" id="sendBtn" title="发送"><svg viewBox="0 0 20 20"><path d="M3 10 17 3l-4 14-3-5-7-2ZM10 12l7-9"/></svg></button>
+          </div>
+        </div>
+        <div class="composer-hint" id="composerHint">Enter 发送，Shift + Enter 换行</div>
+        <span class="mirror" id="mirror"></span>
+        <div id="overlayHost"></div>
+        <div class="tabhint" id="tabhint"><span class="keycap">Tab</span><b class="tabhint-label">续写</b><span>，我会提前 10 分钟到</span></div>
+      </main>
+    </div>
+  </div></div></div>
+
+  <div class="status-line" id="statusLine">刚刚：浮窗已准备好，点一条建议试试</div>
+
+  <div class="judge">
+    <div class="judge-section"><div class="judge-heading">好处</div><ul id="prosList"></ul></div>
+    <div class="judge-section"><div class="judge-heading">代价</div><ul id="consList"></ul></div>
+  </div>
+</div>
+
+<script>
+(function(){
+'use strict';
+const $=id=>document.getElementById(id);
+const stage=$('stage'),scaleHolder=$('scaleHolder'),larkWindow=$('larkWindow'),pane=$('pane'),messagesEl=$('messages'),overlayHost=$('overlayHost');
+const input=$('composerInput'),sendBtn=$('sendBtn'),statusLine=$('statusLine'),msgVerdict=$('msgVerdict'),msgVerdictText=$('msgVerdictText'),inputVerdict=$('inputVerdict'),inputVerdictText=$('inputVerdictText'),oneLiner=$('oneLiner'),prosList=$('prosList'),consList=$('consList'),tabhint=$('tabhint'),mirror=$('mirror'),composerHint=$('composerHint'),toolbarEl=$('toolbar');
+const rounds=[
+ {label:'短句',type:'text',text:'那今天下午 3 点的评审还照常开吗？',suggestions:[['确认','照常开，3 点见'],['追问','需要我提前准备什么吗？'],['改期','能改到 4 点吗？']],emojis:['👍','👌']},
+ {label:'长段落',type:'text',text:'我看了下新版文档，有两个地方想确认：一是口径里“有效订单”是否排除了当天取消的单，二是报表的统计周期是按自然周还是按滚动 7 天算。另外评审会如果照常开，我想先把这两点同步给大家，免得会上再来回对。',suggestions:[['确认','两点都没问题，会上我来讲'],['补充','有效订单已排除当天取消单'],['约时间','会前 10 分钟先对一下？']],emojis:['👍','🙏']},
+ {label:'图片',type:'image',text:'',suggestions:[['确认','收到，我看一下'],['追问','这是哪个环境的截图？'],['认领','这个问题我来跟']],emojis:['👀','👍']}
+];
+const fixedHistory=[
+ {sender:'other',type:'text',text:'上周说的数据口径文档，你那边更新了吗？'},
+ {sender:'self',type:'text',text:'更新了，昨天刚同步到群里'},
+ {sender:'other',type:'text',text:'好，那我按新版来对'}
+];
+const copy={
+ now:{line:'浮窗悬在输入框正上方，正好压在最后一条消息的下半截上。',pros:['（这就是要解决的问题）'],cons:['看不全对方刚说的话','Windows 版压得更多（几乎整条盖住）']},
+ a:{line:'最后一条消息和输入框里的字之间，本来就有约 32px 的空当。把浮窗压扁，刚好塞进去。',pros:['不挡任何消息，输入框和右边的工具按钮也都不挡','位置和现在几乎一样，不用重新找','建议不会被截断','两端做法相同，改动最小'],cons:['浮窗变矮一截（Mac 35 → 24，Windows 45 → 26），可点区域更窄','靠的是飞书这条缝的固定宽度，飞书以后改版式要跟着调']},
+ b:{line:'输入框空着的时候那一行本来没东西，建议直接长在里面。',pros:['任何情况下都不挡消息','点完文字就落在原地'],cons:['一行放不下时：先收起标签，再盖住右边工具按钮，再把长建议缩成省略号（切「窄」看看）','盖住了“发送给…”占位文字']},
+ c:{line:'输入框下面到窗口底边还有约 28px 的空边，把压扁的浮窗放在那里。',pros:['不挡任何消息，也不挡输入框','不依赖消息和输入框之间那条缝','建议不会被截断'],cons:['贴着窗口最底边，离你正在看的消息最远','窗口窄时会盖住“Enter 发送”那行小字','飞书窗口贴着屏幕底边 / 任务栏时会显得挤','同样要压扁（Mac 35 → 24，Windows 45 → 26）']}
+};
+const state={plan:'a',round:0,width:'wide',skin:'mac',mode:'fill',messages:[],dismissed:false,answered:false,loading:false,overlayVisible:true,currentScale:1};
+const query=new URLSearchParams(location.search);
+if(['now','a','b','c'].includes(query.get('plan')))state.plan=query.get('plan');
+if(['wide','narrow'].includes(query.get('width')))state.width=query.get('width');
+if(['mac','win'].includes(query.get('skin')))state.skin=query.get('skin');
+if(['fill','send'].includes(query.get('mode')))state.mode=query.get('mode');
+if(['0','1','2'].includes(query.get('round')))state.round=Number(query.get('round'));
+let typingTimer=null,pendingTimers=[];
+
+function paneW(){return state.width==='wide'?986:620}
+function boxTop(){return 560-28-48}
+function boxLeft(){return 20}
+function boxRight(){return paneW()-18}
+function textTop(){return boxTop()+13}
+function textLeft(){return boxLeft()+13}
+function overlayHeight(){
+  if(state.plan==='a'||state.plan==='c')return state.skin==='mac'?24:26;
+  if(state.plan==='b')return 32;
+  return state.skin==='mac'?35:45;
+}
+function overlayVariant(){
+  if(state.plan==='a'||state.plan==='c')return 'slim';
+  if(state.plan==='b')return 'inbox';
+  return 'std';
+}
+function setStatus(t){statusLine.textContent='刚刚：'+t}
+function clearPending(){pendingTimers.forEach(clearTimeout);pendingTimers=[]}
+function later(fn,ms){const t=setTimeout(fn,ms);pendingTimers.push(t)}
+function currentRound(){return rounds[state.round]}
+function imageSvg(){return '<svg viewBox="0 0 40 40"><rect x="6" y="9" width="28" height="22" rx="3"/><circle cx="14" cy="16" r="2"/><path d="M9 28l7-7 5 5 4-4 6 6"/></svg>'}
+function syncRoundControl(){document.querySelectorAll('.segmented[data-group="round"] button').forEach(b=>b.classList.toggle('selected',Number(b.dataset.value)===state.round))}
+function syncControlStates(){syncRoundControl();['plan','width','skin','mode'].forEach(g=>document.querySelectorAll('.segmented[data-group="'+g+'"] button').forEach(b=>b.classList.toggle('selected',b.dataset.value===state[g])))}
+function resetConversation(roundIndex){
+  clearPending();
+  state.round=roundIndex;syncRoundControl();
+  state.messages=fixedHistory.map(x=>Object.assign({},x));
+  const r=currentRound();
+  state.messages.push({sender:'other',type:r.type,text:r.text});
+  state.dismissed=false;state.answered=false;state.loading=false;state.overlayVisible=true;
+  input.value='';hideTabHint();
+  renderAll();
+  setStatus('已重置到「'+r.label+'」这一轮');
+}
+function renderMessages(){
+  messagesEl.innerHTML='';
+  state.messages.forEach((m,i)=>{
+    const row=document.createElement('div');row.className='msg-row';
+    if(i<state.messages.length-1)row.className+=((i>0&&state.messages[i-1].sender===m.sender)?' gap-same':' gap-change');
+    const av=document.createElement('div');av.className='msg-avatar';av.textContent=m.sender==='other'?'陈':'我';
+    if(i>0&&state.messages[i-1].sender===m.sender)av.classList.add('invisible');
+    const wrap=document.createElement('div');wrap.className='bubble-wrap';
+    const b=document.createElement('div');b.className='bubble '+(m.sender==='self'?'self':'other')+(m.type==='image'?' image':'');
+    if(m.type==='image')b.innerHTML=imageSvg();else b.textContent=m.text;
+    const maxw=Math.min(560,paneW()-64-60);
+    if(m.type!=='image')b.style.maxWidth=maxw+'px';
+    wrap.appendChild(b);
+    if(m.sender==='self'){const rr=document.createElement('span');rr.className='read-receipt';wrap.appendChild(rr)}
+    row.appendChild(av);row.appendChild(wrap);messagesEl.appendChild(row);
+  });
+}
+function sugButton(s,i){
+  const key=state.skin==='mac'?'⌘'+(i+1):'A'+(i+1);
+  const prefix=state.mode==='send'?'点击直接发送：':'点击填入：';
+  return '<button class="sug-item" data-index="'+i+'"><span class="keycap">'+key+'</span><span class="intent">'+s[0]+'</span><i class="intent-sep"></i><span class="sug-text" title="'+escapeHtml(prefix+s[1])+'">'+escapeHtml(s[1])+'</span></button>';
+}
+function escapeHtml(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function overlayHtml(){
+  const r=currentRound(),skin=state.skin,variant=overlayVariant();
+  const classes='fw '+skin+' '+variant+(state.overlayVisible?'':' hidden');
+  const close='<button class="action-btn close" title="隐藏">✕</button>';
+  if(state.loading){
+    return '<div class="'+classes+'" id="fw"><div class="loading-pill fw-cluster"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="loading-text">正在思考回复</span></div><div class="'+(skin==='win'?'action-shell':'fw-cluster')+'">'+close+'</div></div>';
+  }
+  const sep=skin==='mac'?'<i class="vsep"></i>':'';
+  const sendHint=state.mode==='send'?'<span class="send-hint" title="点了就直接发送（按住 ⇧ 只填入）"><svg viewBox="0 0 20 20"><path d="M3 10 17 3l-4 14-3-5-7-2ZM10 12l7-9"/></svg></span>':'';
+  const sug=sendHint+r.suggestions.map((s,i)=>sugButton(s,i)).join(sep);
+  const emoji=skin==='mac'?'<div class="fw-cluster emoji-cluster">'+r.emojis.map(e=>'<button class="emoji-btn" data-emoji="'+e+'">'+e+'</button>').join('')+'</div>':'';
+  const actions='<button class="action-btn regen" title="重新生成">↻</button>'+close;
+  if(skin==='win')return '<div class="'+classes+'" id="fw"><div class="suggest-shell fw-cluster">'+sug+'</div><div class="action-shell fw-cluster">'+actions+'</div></div>';
+  return '<div class="'+classes+'" id="fw">'+emoji+'<div class="fw-cluster suggest-cluster">'+sug+'</div><div class="fw-cluster action-cluster">'+actions+'</div></div>';
+}
+function renderOverlay(){
+  overlayHost.innerHTML=overlayHtml();
+  const fw=$('fw');
+  if(fw){
+    fw.querySelectorAll('.sug-item').forEach(btn=>btn.addEventListener('click',ev=>chooseSuggestion(Number(btn.dataset.index),ev.shiftKey)));
+    fw.querySelectorAll('.emoji-btn').forEach(btn=>btn.addEventListener('click',()=>setStatus('已表态 '+btn.dataset.emoji)));
+    const close=fw.querySelector('.close');if(close)close.addEventListener('click',dismissOverlay);
+    const regen=fw.querySelector('.regen');if(regen)regen.addEventListener('click',regenerate);
+  }
+  positionOverlay();
+}
+function computeBasePosition(){
+  const h=overlayHeight(),leftText=textLeft();
+  if(state.plan==='now'){
+    const bottom=state.skin==='mac'?textTop()-10:boxTop()-9;
+    return {left:leftText,top:bottom-h,height:h};
+  }
+  if(state.plan==='a'){
+    const bottom=state.skin==='mac'?boxTop()+10:boxTop()+11;
+    return {left:leftText,top:bottom-h,height:h};
+  }
+  if(state.plan==='b')return {left:leftText+10,top:boxTop()+24-h/2,height:h};
+  return {left:boxLeft(),top:boxTop()+48+(state.skin==='mac'?2:1),height:h};
+}
+function positionOverlay(){
+  renderSize();
+  const fw=$('fw');
+  if(!fw){judge();return}
+  fw.classList.toggle('hidden',!state.overlayVisible);
+  if(!state.overlayVisible){positionTabHintIfVisible();judge();return}
+  const pos=computeBasePosition();
+  fw.style.left=pos.left+'px';fw.style.top=pos.top+'px';
+  fw.classList.remove('hide-intent','compact');
+  fw.querySelectorAll('.sug-text').forEach(x=>{x.style.maxWidth='';x.parentElement.classList.remove('truncated')});
+  if(state.plan==='b')adaptInbox(fw,pos.left);
+  positionTabHintIfVisible();
+  judge();
+}
+function adaptInbox(fw,left){
+  const toolbarLeft=boxRight()-10-220;
+  let avail=toolbarLeft-8-left;
+  if(fw.offsetWidth<=avail)return;
+  fw.classList.add('hide-intent');
+  if(fw.offsetWidth<=avail)return;
+  avail=boxRight()-8-left;
+  if(fw.offsetWidth<=avail)return;
+  fw.classList.add('compact');
+  if(fw.offsetWidth<=avail)return;
+  const texts=Array.from(fw.querySelectorAll('.sug-text'));
+  const textSum=texts.reduce((n,x)=>n+x.offsetWidth,0);
+  const fixed=Math.max(0,fw.offsetWidth-textSum);
+  const per=Math.max(56,Math.floor((avail-fixed)/3));
+  texts.forEach(x=>{x.style.maxWidth=per+'px';if(x.scrollWidth>x.clientWidth)x.parentElement.classList.add('truncated')});
+}
+function lastBubble(){
+  const rows=messagesEl.querySelectorAll('.msg-row');
+  if(!rows.length)return null;
+  return rows[rows.length-1].querySelector('.bubble');
+}
+function judge(){
+  document.querySelectorAll('.bubble').forEach(b=>b.classList.remove('blocked-last','blocked-other'));
+  const fw=$('fw');
+  let cls='collapsed',text='浮窗已收起',inputCls='collapsed',inputText='浮窗已收起';
+  const visible=fw&&state.overlayVisible&&!fw.classList.contains('hidden')&&input.value.length===0;
+  if(visible){
+    const clusters=Array.from(fw.querySelectorAll('.fw-cluster,.suggest-shell,.action-shell,.loading-pill')).filter(el=>el.offsetParent!==null);
+    if(clusters.length){
+      const rects=clusters.map(el=>el.getBoundingClientRect());
+      const overlap=(u,r)=>Math.min(u.bottom,r.bottom)-Math.max(u.top,r.top)>1&&Math.min(u.right,r.right)-Math.max(u.left,r.left)>1;
+      const hitRect=r=>rects.some(u=>overlap(u,r));
+      const bubbles=Array.from(document.querySelectorAll('.bubble'));
+      const last=lastBubble();
+      const hit=b=>hitRect(b.getBoundingClientRect());
+      if(last&&hit(last)){cls='fail';text='挡住了最后一条消息';last.classList.add('blocked-last')}
+      else{
+        const other=bubbles.find(b=>b!==last&&hit(b));
+        if(other){cls='warn';text='最后一条没挡，但盖住了前面的消息';other.classList.add('blocked-other')}
+        else{cls='pass';text='没有挡住任何消息'}
+      }
+      const hits=[];
+      if(input.value.length===0){
+        mirror.textContent=input.placeholder;
+        const pr=pane.getBoundingClientRect(),k=state.currentScale;
+        const ph={left:pr.left+textLeft()*k,top:pr.top+textTop()*k,right:pr.left+(textLeft()+mirror.offsetWidth)*k,bottom:pr.top+(textTop()+22)*k};
+        if(hitRect(ph))hits.push('占位文字');
+      }
+      if(hitRect(toolbarEl.getBoundingClientRect()))hits.push('工具按钮');
+      if(hitRect(composerHint.getBoundingClientRect()))hits.push('“Enter 发送”小字');
+      if(hits.length){inputCls='warn';inputText='盖住了'+hits.join('、')}
+      else{inputCls='pass';inputText='没挡输入框'}
+    }
+  }
+  msgVerdict.className='verdict '+cls;msgVerdictText.textContent=text;
+  inputVerdict.className='verdict '+inputCls;inputVerdictText.textContent=inputText;
+  renderCopy();
+}
+function renderCopy(){
+  const c=copy[state.plan];oneLiner.textContent=c.line;
+  prosList.innerHTML=c.pros.map(x=>'<li>'+escapeHtml(x)+'</li>').join('');
+  const cons=c.cons.slice();
+  if(state.width==='narrow'&&['now','a','c'].includes(state.plan))cons.push('窗口太窄时浮窗会伸出飞书窗口右边（现状如此，这次不改）');
+  consList.innerHTML=cons.map(x=>'<li>'+escapeHtml(x)+'</li>').join('');
+}
+function renderSize(){
+  const w=paneW()+194;
+  pane.style.width=paneW()+'px';larkWindow.style.width=w+'px';scaleHolder.style.width=w+'px';scaleHolder.style.height='560px';
+  const container=stage.clientWidth||stage.parentElement.clientWidth;
+  const k=Math.min(1,container/w);state.currentScale=k||1;
+  scaleHolder.style.transform='scale('+state.currentScale+')';
+  stage.style.height=(560*state.currentScale)+'px';
+}
+function renderAll(){renderSize();renderMessages();renderOverlay()}
+function chooseSuggestion(i,shift){
+  if(!state.overlayVisible||state.loading)return;
+  const text=currentRound().suggestions[i][1];
+  const hasDraft=input.value.trim().length>0;
+  const fillOnly=hasDraft||state.mode==='fill'||shift;
+  if(fillOnly){
+    input.value=text;input.focus();input.setSelectionRange(text.length,text.length);
+    state.overlayVisible=false;hideTabHint();scheduleTabHint();
+    setStatus(hasDraft?'输入框里有草稿，这次只填入':'已填入输入框，按 Enter 发送');
+    positionOverlay();return;
+  }
+  sendText(text,true);
+  setStatus('已直接发出');
+}
+function sendText(text,direct){
+  const v=(text===undefined?input.value:text).trim();
+  if(!v)return;
+  state.messages.push({sender:'self',type:'text',text:v});
+  input.value='';state.answered=true;state.dismissed=false;state.loading=false;state.overlayVisible=false;hideTabHint();
+  renderMessages();renderOverlay();
+  if(!direct)setStatus('已发出');
+  later(()=>{
+    state.round=(state.round+1)%rounds.length;syncRoundControl();
+    const r=currentRound();
+    state.messages.push({sender:'other',type:r.type,text:r.text});
+    state.answered=false;state.dismissed=false;state.loading=true;state.overlayVisible=true;
+    renderMessages();renderOverlay();
+    later(()=>{state.loading=false;renderOverlay()},400);
+  },900);
+}
+function dismissOverlay(){state.dismissed=true;state.overlayVisible=false;setStatus('已收起，等下一条消息');renderOverlay()}
+function regenerate(){if(state.loading)return;state.loading=true;state.overlayVisible=true;renderOverlay();later(()=>{state.loading=false;renderOverlay()},400)}
+function hideTabHint(){tabhint.style.display='none'}
+function scheduleTabHint(){
+  clearTimeout(typingTimer);hideTabHint();
+  if(state.skin!=='mac'||!input.value)return;
+  typingTimer=setTimeout(()=>{if(state.skin==='mac'&&input.value){tabhint.style.display='flex';positionTabHintIfVisible()}},600);
+}
+function positionTabHintIfVisible(){
+  if(tabhint.style.display==='none')return;
+  let x,y;
+  const h=28;
+  if(state.plan==='b'){
+    mirror.textContent=input.value;
+    x=textLeft()+mirror.offsetWidth+10;
+    y=boxTop()+24-h/2;
+    const hw=tabhint.offsetWidth||180;
+    if(x+hw>boxRight()-8)x=boxRight()-8-hw;
+  }else{
+    const p=computeBasePosition();x=p.left;y=p.top+p.height/2-h/2;
+  }
+  tabhint.style.left=x+'px';tabhint.style.top=y+'px';
+}
+function acceptTabHint(){
+  input.value=input.value+'，我会提前 10 分钟到';input.focus();input.setSelectionRange(input.value.length,input.value.length);
+  hideTabHint();clearTimeout(typingTimer);positionOverlay();
+}
+
+document.querySelectorAll('.segmented').forEach(seg=>{
+  seg.addEventListener('click',ev=>{
+    const btn=ev.target.closest('button');if(!btn)return;
+    seg.querySelectorAll('button').forEach(b=>b.classList.remove('selected'));btn.classList.add('selected');
+    const group=seg.dataset.group,val=btn.dataset.value;
+    if(group==='round')resetConversation(Number(val));
+    else{
+      state[group]=group==='width'?val:val;
+      if(group==='skin')hideTabHint();
+      renderAll();
+    }
+  });
+});
+$('resetBtn').addEventListener('click',()=>resetConversation(state.round));
+sendBtn.addEventListener('click',()=>sendText());
+input.addEventListener('keydown',ev=>{
+  if(ev.key==='Enter'){ev.preventDefault();sendText()}
+});
+input.addEventListener('input',()=>{
+  if(input.value.length>0){state.overlayVisible=false;positionOverlay();scheduleTabHint()}
+  else{hideTabHint();clearTimeout(typingTimer);if(!state.answered&&!state.dismissed){state.overlayVisible=true}positionOverlay()}
+});
+tabhint.addEventListener('click',acceptTabHint);
+document.addEventListener('keydown',ev=>{
+  if(ev.altKey&&['Digit1','Digit2','Digit3'].includes(ev.code)){
+    const fw=$('fw');
+    if(fw&&state.overlayVisible&&!state.loading){ev.preventDefault();chooseSuggestion(Number(ev.code.slice(-1))-1,ev.shiftKey)}
+  }
+  if(ev.key==='Escape'&&state.overlayVisible)dismissOverlay();
+  if(ev.key==='Tab'&&tabhint.style.display!=='none'){ev.preventDefault();acceptTabHint()}
+});
+window.addEventListener('resize',()=>positionOverlay());
+if(window.ResizeObserver)new ResizeObserver(()=>positionOverlay()).observe(stage);
+
+syncControlStates();
+resetConversation(state.round);
+setStatus('浮窗已准备好，点一条建议试试');
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+.build/
+build/
+.DS_Store
+*.xcodeproj
+.swiftpm/
+windows-mvp/dist/
+bin/
+obj/
+docs/strategy-proposals/*.md
+!docs/strategy-proposals/README.md
