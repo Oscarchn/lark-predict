@@ -88,7 +88,7 @@ namespace LarkPredictWin
         private static bool _hadSavedText;
         private static uint _writtenSeq;
 
-        public static void PasteIntoFeishu(string text, FeishuChatSnapshot snap, Dispatcher uiDispatcher)
+        public static void PasteIntoFeishu(string text, FeishuChatSnapshot snap, Dispatcher uiDispatcher, bool preserveCaret = false)
         {
             if (string.IsNullOrEmpty(text)) return;
 
@@ -109,8 +109,8 @@ namespace LarkPredictWin
             }
             _writtenSeq = GetClipboardSequenceNumber();
 
-            // 3. Ensure Feishu input box has keyboard focus
-            bool needClick = snap != null && snap.HasInputBox && !snap.IsInputFocused;
+            // 3. Ensure Feishu input box has keyboard focus (skip clicking when preserving caret for Tab continuation)
+            bool needClick = !preserveCaret && snap != null && snap.HasInputBox && !snap.IsInputFocused;
             if (snap != null && snap.WindowHwnd != IntPtr.Zero)
             {
                 SetForegroundWindow(snap.WindowHwnd);

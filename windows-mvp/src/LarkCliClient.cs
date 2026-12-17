@@ -235,17 +235,41 @@ namespace LarkPredictWin
 
             try
             {
-                var res = await RunRawAsync(bin, new[] { "auth", "status", "--json", "--verify" }, 10, ct);
+                var res = await RunRawAsync(bin, new[] { "auth", "status", "--json", "--verify" }, 12, ct);
                 ParseAuthStatusJson(res.StdOut, res.StdErr, res.ExitCode, status);
+                // If --verify failed due to transient network error while local token exists, retry local-only --json
+                if (!status.UserLoggedIn && status.ConfigInitialized && res.ExitCode != 0
+                    && (status.DetailMessage ?? "").IndexOf("dpapi", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    try
+                    {
+                        var resLocal = await RunRawAsync(bin, new[] { "auth", "status", "--json" }, 8, ct);
+                        var localStatus = new LarkCliEnvStatus { Installed = true, BinaryPath = bin };
+                        ParseAuthStatusJson(resLocal.StdOut, resLocal.StdErr, resLocal.ExitCode, localStatus);
+                        if (localStatus.UserLoggedIn)
+                        {
+                            status.ConfigInitialized = localStatus.ConfigInitialized;
+                            status.UserLoggedIn = true;
+                            status.UserName = localStatus.UserName;
+                            status.UserOpenId = localStatus.UserOpenId;
+                            status.TokenStatus = localStatus.TokenStatus;
+                            status.DetailMessage = localStatus.DetailMessage;
+                        }
+                    }
+                    catch { }
+                }
                 if (status.UserLoggedIn)
                 {
                     if (!string.IsNullOrEmpty(status.UserOpenId)) _ownerOpenId = status.UserOpenId;
                     if (!string.IsNullOrEmpty(status.UserName)) _ownerName = status.UserName;
                 }
+                AppLog.Info(string.Format("LarkCli detect installed=True configInit={0} userLoggedIn={1} tokenStatus={2} exit={3}",
+                    status.ConfigInitialized, status.UserLoggedIn, status.TokenStatus ?? "", res.ExitCode));
             }
             catch (Exception ex)
             {
                 status.DetailMessage = "检测登录态失败：" + ex.Message;
+                AppLog.Error("LarkCli detect failed: " + ex.Message);
             }
             return status;
         }
@@ -260,20 +284,23 @@ namespace LarkPredictWin
                 if (root == null)
                 {
                     string errText = ((stderr ?? "") + " " + (stdout ?? "")).Trim();
-                    target.ConfigInitialized = errText.IndexOf("config init", StringComparison.OrdinalIgnoreCase) < 0;
+                    target.ConfigInitialized = errText.IndexOf("config init", StringComparison.OrdinalIgnoreCase) < 0
+                        && errText.IndexOf("not configured", StringComparison.OrdinalIgnoreCase) < 0;
                     target.UserLoggedIn = false;
                     target.DetailMessage = errText.Length > 0 ? Clip(errText, 120) : "尚未登录飞书账号";
                     return;
                 }
 
-                // Detect error envelope (e.g. uninitialized config)
+                // Detect error envelope (e.g. uninitialized config or DPAPI error)
                 if (root.ContainsKey("ok") && root["ok"] is bool && !(bool)root["ok"])
                 {
                     var errObj = root.ContainsKey("error") ? root["error"] as Dictionary<string, object> : null;
+                    string subtype = errObj != null ? GetStr(errObj, "subtype") : "";
                     string msg = errObj != null && errObj.ContainsKey("message") ? Convert.ToString(errObj["message"]) : "";
                     string hint = errObj != null && errObj.ContainsKey("hint") ? Convert.ToString(errObj["hint"]) : "";
                     string combined = (msg + " " + hint).Trim();
-                    target.ConfigInitialized = combined.IndexOf("config init", StringComparison.OrdinalIgnoreCase) < 0;
+                    target.ConfigInitialized = !string.Equals(subtype, "not_configured", StringComparison.OrdinalIgnoreCase)
+                        && combined.IndexOf("config init", StringComparison.OrdinalIgnoreCase) < 0;
                     target.UserLoggedIn = false;
                     target.DetailMessage = combined.Length > 0 ? Clip(combined, 140) : "请先初始化并登录 lark-cli";
                     return;
@@ -290,6 +317,7 @@ namespace LarkPredictWin
                 {
                     string uStatus = GetStr(user, "status");
                     string tokenStatus = GetStr(user, "tokenStatus");
+                    if (string.IsNullOrEmpty(tokenStatus)) tokenStatus = GetStr(user, "token_status");
                     string uName = GetStr(user, "userName");
                     if (string.IsNullOrEmpty(uName)) uName = GetStr(user, "name");
                     string openId = GetStr(user, "openId");
@@ -299,16 +327,22 @@ namespace LarkPredictWin
                     target.UserOpenId = openId;
                     target.TokenStatus = tokenStatus;
 
-                    bool active = string.Equals(uStatus, "logged_in", StringComparison.OrdinalIgnoreCase)
+                    bool available = user.ContainsKey("available") && user["available"] is bool && (bool)user["available"];
+                    // @larksuite/cli v1.0.x reports status="ready" + available=true + tokenStatus="valid"
+                    bool active = available
+                        || string.Equals(uStatus, "ready", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(uStatus, "logged_in", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(uStatus, "active", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(uStatus, "valid", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(uStatus, "authenticated", StringComparison.OrdinalIgnoreCase);
                     bool tokenValid = string.IsNullOrEmpty(tokenStatus)
                         || string.Equals(tokenStatus, "valid", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(tokenStatus, "ok", StringComparison.OrdinalIgnoreCase);
-                    bool verified = !data.ContainsKey("verified") || !(data["verified"] is bool) || (bool)data["verified"];
+                        || string.Equals(tokenStatus, "ok", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(tokenStatus, "active", StringComparison.OrdinalIgnoreCase);
+                    bool userVerified = !user.ContainsKey("verified") || !(user["verified"] is bool) || (bool)user["verified"];
+                    bool topVerified = !data.ContainsKey("verified") || !(data["verified"] is bool) || (bool)data["verified"];
 
-                    target.UserLoggedIn = active && tokenValid && verified;
+                    target.UserLoggedIn = active && tokenValid && userVerified && topVerified;
                     if (target.UserLoggedIn)
                     {
                         target.DetailMessage = string.IsNullOrEmpty(uName)
@@ -318,7 +352,7 @@ namespace LarkPredictWin
                     else
                     {
                         target.DetailMessage = string.IsNullOrEmpty(tokenStatus)
-                            ? "已安装 lark-cli，但飞书个人态尚未登录"
+                            ? ("已安装 lark-cli，但飞书个人态尚未登录" + (string.IsNullOrEmpty(uStatus) ? "" : (" (" + uStatus + ")")))
                             : ("飞书登录态已失效 (" + tokenStatus + ")，需重新授权");
                     }
                     return;
@@ -383,8 +417,12 @@ namespace LarkPredictWin
                 if (data != null)
                 {
                     string url = GetStr(data, "verification_uri_complete");
+                    if (string.IsNullOrEmpty(url)) url = GetStr(data, "verificationUriComplete");
                     if (string.IsNullOrEmpty(url)) url = GetStr(data, "verification_url");
+                    if (string.IsNullOrEmpty(url)) url = GetStr(data, "verification_uri");
+                    if (string.IsNullOrEmpty(url)) url = GetStr(data, "verificationUri");
                     string code = GetStr(data, "device_code");
+                    if (string.IsNullOrEmpty(code)) code = GetStr(data, "deviceCode");
                     if (!string.IsNullOrEmpty(url) && !string.IsNullOrEmpty(code))
                     {
                         res.Ok = true;

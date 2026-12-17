@@ -31,7 +31,13 @@ namespace LarkPredictWin
         private LarkCliEnvStatus _lastStatus;
         private bool _isBusy;
         private bool _userToggledCheck;
+        private bool _sawNotReadyBefore;
         private CancellationTokenSource _loginCts;
+
+        public bool IsReady
+        {
+            get { return _lastStatus != null && _lastStatus.IsReadyForUserIm; }
+        }
 
         public bool ConnectChecked
         {
@@ -190,11 +196,14 @@ namespace LarkPredictWin
                 _connectCheck.IsEnabled = true;
                 if (!_userToggledCheck)
                 {
-                    _connectCheck.IsChecked = _isOnboarding ? true : _cfg.LarkCliEnabled;
+                    // Auto-check during onboarding OR right after user completes login inside this window
+                    _connectCheck.IsChecked = (_isOnboarding || _sawNotReadyBefore) ? true : _cfg.LarkCliEnabled;
                 }
                 _hintText.Text = "开启后可读取完整上下文提升回复准确度并解锁一键表情水滴；取消勾选则仅纯读屏、不显示表情水滴。";
                 return;
             }
+
+            _sawNotReadyBefore = true;
 
             if (st.Installed)
             {
@@ -417,6 +426,13 @@ namespace LarkPredictWin
             LoadInitialValues();
             SetStep(1);
 
+            Activated += (s, e) =>
+            {
+                if (_step == 3 && _larkCliCard != null && !_larkCliCard.IsReady)
+                {
+                    _larkCliCard.RefreshStatusAsync();
+                }
+            };
             Closed += (s, e) => StopFeishuPoll();
         }
 

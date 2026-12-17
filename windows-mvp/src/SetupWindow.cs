@@ -113,6 +113,13 @@ namespace LarkPredictWin
             BuildUi();
             LoadValues();
             if (_larkCliCard != null) _larkCliCard.RefreshStatusAsync();
+            Activated += (s, e) =>
+            {
+                if (_larkCliCard != null && !_larkCliCard.IsReady)
+                {
+                    _larkCliCard.RefreshStatusAsync();
+                }
+            };
         }
 
         private void BuildUi()

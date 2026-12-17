@@ -320,11 +320,15 @@ namespace LarkPredictWin
                     throw new Exception("EvolutionGate should allow >=7d && >=10 impressions");
 
                 var cliStatusOk = new LarkCliEnvStatus { Installed = true };
-                LarkCliClient.ParseAuthStatusJson("{\"ok\":true,\"data\":{\"identities\":{\"user\":{\"status\":\"logged_in\",\"userName\":\"测试用户\",\"openId\":\"ou_123\"}}}}", "", 0, cliStatusOk);
-                if (!cliStatusOk.UserLoggedIn || cliStatusOk.UserOpenId != "ou_123")
-                    throw new Exception("LarkCli auth status parser (logged_in) failed");
+                LarkCliClient.ParseAuthStatusJson("{\"identities\":{\"user\":{\"status\":\"ready\",\"available\":true,\"verified\":true,\"userName\":\"测试用户\",\"openId\":\"ou_123\",\"tokenStatus\":\"valid\"}},\"identity\":\"user\",\"verified\":true}", "", 0, cliStatusOk);
+                if (!cliStatusOk.UserLoggedIn || cliStatusOk.UserOpenId != "ou_123" || !cliStatusOk.IsReadyForUserIm)
+                    throw new Exception("LarkCli auth status parser (v1.0 ready) failed");
+                var cliStatusExpired = new LarkCliEnvStatus { Installed = true };
+                LarkCliClient.ParseAuthStatusJson("{\"identities\":{\"user\":{\"status\":\"expired\",\"available\":false,\"verified\":false,\"tokenStatus\":\"expired\"}},\"identity\":\"user\",\"verified\":false}", "", 0, cliStatusExpired);
+                if (cliStatusExpired.UserLoggedIn || !cliStatusExpired.ConfigInitialized)
+                    throw new Exception("LarkCli auth status parser (expired) failed");
                 var cliStatusUninit = new LarkCliEnvStatus { Installed = true };
-                LarkCliClient.ParseAuthStatusJson("{\"ok\":false,\"error\":{\"message\":\"please run lark-cli config init\"}}", "", 1, cliStatusUninit);
+                LarkCliClient.ParseAuthStatusJson("{\"ok\":false,\"error\":{\"type\":\"config\",\"subtype\":\"not_configured\",\"message\":\"not configured\",\"hint\":\"run lark-cli config init --new\"}}", "", 3, cliStatusUninit);
                 if (cliStatusUninit.UserLoggedIn || cliStatusUninit.ConfigInitialized)
                     throw new Exception("LarkCli auth status parser (uninitialized) failed");
 
@@ -479,6 +483,11 @@ namespace LarkPredictWin
         private string _activeContinuationSuffix = "";
         private string _activeContinuationDraft = "";
         private string _activeContinuationChat = "";
+        private DateTime _lastTypingKeyUtc = DateTime.MinValue;
+        private DateTime _lastSnapshotAtUtc = DateTime.MinValue;
+        private bool _continuationPendingAfterPause;
+        private string _lastObservedDraft = "";
+        private string _lastObservedDraftChat = "";
 
         // Reaction 3s undo state
         private string _lastAppliedReactionMsgId = "";
@@ -984,6 +993,9 @@ namespace LarkPredictWin
             CheckInstantSendReconciliation(snap);
 
             _latestSnap = snap;
+            _lastSnapshotAtUtc = DateTime.UtcNow;
+            string snapDraft = (snap.DraftText ?? "").TrimEnd('\r', '\n');
+
             if (!string.IsNullOrEmpty(snap.ChatName) && chatSwitched)
             {
                 _lastChatName = snap.ChatName;
@@ -992,6 +1004,11 @@ namespace LarkPredictWin
                 _lastTriggeredFingerprint = "";
                 _lastNonEmptyDraft = "";
                 _lastNonEmptyDraftChat = "";
+                _lastObservedDraft = snapDraft;
+                _lastObservedDraftChat = snap.ChatName;
+                _activeContinuationDraft = "";
+                _activeContinuationChat = "";
+                _continuationPendingAfterPause = false;
                 _activeLarkCtx = null;
                 _isShowingReactionFeedback = false;
                 if (_reactionFeedbackTimer != null) _reactionFeedbackTimer.Stop();
@@ -1029,29 +1046,64 @@ namespace LarkPredictWin
                 return;
             }
 
-            // If user is currently viewing/using Tab typing continuation or reaction undo feedback, don't clobber it
-            if (_hook.IsContinuationVisible || _isShowingReactionFeedback)
+            if (_isShowingReactionFeedback)
             {
-                if (_hook.IsContinuationVisible && string.IsNullOrWhiteSpace(snap.DraftText))
-                {
-                    CancelTypingContinuation();
-                    _overlay.HideBar();
-                    _hook.IsOverlayVisible = false;
-                }
                 return;
             }
 
-            // If user already started typing a draft, hide auto-suggestions so we don't distract
-            if (!string.IsNullOrWhiteSpace(snap.DraftText) && snap.IsInputFocused && !_lastIsMock)
+            // Active draft handling & Tab typing continuation (handles UIA latency & CJK IME commits reliably)
+            if (!string.IsNullOrWhiteSpace(snapDraft) && !_lastIsMock)
             {
-                if (_overlay.IsBarVisible || HasPendingPredictionTasks())
+                if (!_hook.IsContinuationVisible && (_overlay.IsBarVisible || HasPendingPredictionTasks()))
                 {
                     CancelPendingPrediction();
                     _overlay.HideBar();
                     _hook.IsOverlayVisible = false;
                     _hook.SuggestionCount = 0;
                 }
+
+                bool draftChanged = !string.Equals(snapDraft, _lastObservedDraft, StringComparison.Ordinal)
+                    || !string.Equals(snap.ChatName, _lastObservedDraftChat, StringComparison.Ordinal);
+
+                if (draftChanged)
+                {
+                    _lastObservedDraft = snapDraft;
+                    _lastObservedDraftChat = snap.ChatName;
+                    if (_hook.IsContinuationVisible && !string.Equals(snapDraft, _activeContinuationDraft, StringComparison.Ordinal))
+                    {
+                        CancelTypingContinuation();
+                        _overlay.HideBar();
+                        _hook.IsOverlayVisible = false;
+                    }
+                    if (_cfg.TypingContinuationEnabled && !_cfg.MockMode && snapDraft.Trim().Length >= 2 && snapDraft.Length <= 120)
+                    {
+                        _continuationPendingAfterPause = true;
+                        if (_typingPauseTimer != null)
+                        {
+                            _typingPauseTimer.Stop();
+                            _typingPauseTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(200, Math.Min(1500, _cfg.TypingPauseMs)));
+                            _typingPauseTimer.Start();
+                        }
+                    }
+                }
+                else if (_continuationPendingAfterPause && (_typingPauseTimer == null || !_typingPauseTimer.IsEnabled))
+                {
+                    // Pause timer already elapsed while UIA was catching up -> fire continuation now!
+                    TriggerTypingContinuation();
+                }
                 return;
+            }
+            else
+            {
+                _lastObservedDraft = "";
+                _lastObservedDraftChat = snap.ChatName ?? "";
+                _continuationPendingAfterPause = false;
+                if (_hook.IsContinuationVisible)
+                {
+                    CancelTypingContinuation();
+                    _overlay.HideBar();
+                    _hook.IsOverlayVisible = false;
+                }
             }
 
             if (snap.IsLastMessageFromSelf)
@@ -1688,6 +1740,7 @@ namespace LarkPredictWin
             if (!_lastFrontmost || !_cfg.Enabled || _cfg.MockMode) return;
 
             // User is actively typing -> cancel current continuation and restart pause timer
+            _lastTypingKeyUtc = DateTime.UtcNow;
             CancelTypingContinuation();
             if (_hook.IsContinuationVisible)
             {
@@ -1697,6 +1750,7 @@ namespace LarkPredictWin
 
             if (_cfg.TypingContinuationEnabled && _typingPauseTimer != null)
             {
+                _continuationPendingAfterPause = true;
                 _typingPauseTimer.Stop();
                 _typingPauseTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(200, Math.Min(1500, _cfg.TypingPauseMs)));
                 _typingPauseTimer.Start();
@@ -1709,35 +1763,68 @@ namespace LarkPredictWin
             if (!_lastFrontmost || !_cfg.Enabled || !_cfg.TypingContinuationEnabled || _cfg.MockMode) return;
             if (_autoSendText != null || _isShowingReactionFeedback) return;
 
+            // If UIA hasn't finished reading after the user's latest keystroke yet, wait for the imminent fresh snapshot!
+            if (_lastSnapshotAtUtc < _lastTypingKeyUtc && (DateTime.UtcNow - _lastTypingKeyUtc).TotalMilliseconds < 1500)
+            {
+                _continuationPendingAfterPause = true;
+                _clickWake.Set();
+                return;
+            }
+
             var snap = _latestSnap;
-            if (snap == null || string.IsNullOrEmpty(snap.ChatName) || !_cfg.IsChatAllowed(snap.ChatName)) return;
-            if (!snap.IsInputFocused) return;
+            if (snap == null || string.IsNullOrEmpty(snap.ChatName) || !_cfg.IsChatAllowed(snap.ChatName))
+            {
+                _continuationPendingAfterPause = false;
+                return;
+            }
+            bool recentKey = (DateTime.UtcNow - _lastTypingKeyUtc).TotalSeconds <= 6.0;
+            if (!snap.HasInputBox && !recentKey)
+            {
+                _continuationPendingAfterPause = false;
+                return;
+            }
 
             string draft = (snap.DraftText ?? "").TrimEnd('\r', '\n');
-            if (draft.Trim().Length < 2 || draft.Length > 120) return;
+            if (draft.Trim().Length < 2 || draft.Length > 120)
+            {
+                _continuationPendingAfterPause = false;
+                return;
+            }
             if (string.Equals(draft, _activeContinuationDraft, StringComparison.Ordinal)
                 && string.Equals(snap.ChatName, _activeContinuationChat, StringComparison.Ordinal))
             {
+                _continuationPendingAfterPause = false;
                 return;
             }
 
             string apiKey = SecureKeyStore.LoadKey(_cfg.ProviderId);
             bool keyOptional = string.Equals(_cfg.ProviderId, "custom", StringComparison.OrdinalIgnoreCase);
-            if (!keyOptional && string.IsNullOrWhiteSpace(apiKey)) return;
+            if (!keyOptional && string.IsNullOrWhiteSpace(apiKey))
+            {
+                _continuationPendingAfterPause = false;
+                return;
+            }
 
+            _continuationPendingAfterPause = false;
             CancelPendingPrediction();
             CancelTypingContinuation();
             int cGen = ++_continuationGeneration;
             _continuationCts = new CancellationTokenSource();
             var ct = _continuationCts.Token;
             var lctx = _activeLarkCtx;
+            AppLog.Info("Continuation trigger draftLen=" + draft.Length + " focused=" + snap.IsInputFocused);
 
             Task.Run(async () =>
             {
                 try
                 {
                     var res = await _llm.PredictContinuationAsync(_cfg, apiKey, snap, lctx, draft, ct);
-                    if (ct.IsCancellationRequested || string.IsNullOrWhiteSpace(res.Continuation)) return;
+                    if (ct.IsCancellationRequested) return;
+                    if (string.IsNullOrWhiteSpace(res.Continuation))
+                    {
+                        AppLog.Info("Continuation empty ms=" + res.ElapsedMs);
+                        return;
+                    }
 
                     PostUi(() =>
                     {
@@ -1769,15 +1856,19 @@ namespace LarkPredictWin
         {
             if (string.IsNullOrWhiteSpace(_activeContinuationSuffix)) return;
             string suffix = _activeContinuationSuffix;
+            string expectedNextDraft = (_activeContinuationDraft ?? "") + suffix;
             var snap = _latestSnap;
             CancelTypingContinuation();
+            _lastObservedDraft = expectedNextDraft;
+            _activeContinuationDraft = expectedNextDraft;
+            _continuationPendingAfterPause = false;
             _overlay.HideBar();
             _hook.IsOverlayVisible = false;
             _hook.IsContinuationVisible = false;
             _hook.SuggestionCount = 0;
 
-            // Safety redline: Tab continuation ONLY pastes suffix into the input box; NEVER auto-sends!
-            ClipboardPaster.PasteIntoFeishu(suffix, snap, _ui);
+            // Safety redline: Tab continuation ONLY pastes suffix at current caret; NEVER clicks mid-box and NEVER auto-sends!
+            ClipboardPaster.PasteIntoFeishu(suffix, snap, _ui, true);
             AppLog.Info("Accepted Tab continuation len=" + suffix.Length);
         }
 

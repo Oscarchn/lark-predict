@@ -398,6 +398,46 @@ namespace LarkPredictWin
                 string chatName = !string.IsNullOrEmpty(headerTitle) ? headerTitle : placeholderChatName;
                 string draftText = ExtractUnsentDraft(rawInputVal, placeholderStr, chatName);
 
+                // Fallback: Feishu Electron may expose typed text via child Text nodes inside the input rect
+                if (string.IsNullOrEmpty(draftText) && hasInput)
+                {
+                    double padX = 6 * scale;
+                    double padY = 6 * scale;
+                    var inputChildTexts = items
+                        .Where(x => x.ControlType == UIA_TextControlTypeId
+                            && !string.IsNullOrEmpty(x.Name)
+                            && x.Left >= inputLeft - padX && x.Right <= inputLeft + inputWidth + padX
+                            && x.Top >= inputTop - padY && x.Bottom <= inputTop + inputHeight + padY
+                            && !IsPlaceholderText(x.Name)
+                            && !IsIgnoredChromeText(x.Name))
+                        .OrderBy(x => Math.Round(x.Top / (6 * scale)))
+                        .ThenBy(x => x.Left)
+                        .Select(x => x.Name)
+                        .ToList();
+                    if (inputChildTexts.Count > 0)
+                    {
+                        string joined = string.Join("", inputChildTexts).Trim();
+                        draftText = ExtractUnsentDraft(joined, placeholderStr, chatName);
+                    }
+                }
+
+                // Chromium/Electron often puts HasKeyboardFocus on a child text/paragraph element inside inputNode
+                bool isInputFocused = false;
+                if (inputNode != null)
+                {
+                    if (inputNode.Focused)
+                    {
+                        isInputFocused = true;
+                    }
+                    else
+                    {
+                        double fPad = 8 * scale;
+                        isInputFocused = items.Any(x => x.Focused
+                            && x.Left >= inputLeft - fPad && x.Right <= inputLeft + inputWidth + fPad
+                            && x.Top >= inputTop - fPad && x.Bottom <= inputTop + inputHeight + fPad);
+                    }
+                }
+
                 // 3. Parse Left-Aligned (Same-Side) Message Feed!
                 double msgBandTop = chatTop + (95 * scale);
                 double msgBandBottom = Math.Min(chatBottom - (110 * scale), inputTop - (12 * scale));
@@ -469,7 +509,7 @@ namespace LarkPredictWin
                     InputTop = inputTop,
                     InputWidth = inputWidth,
                     InputHeight = inputHeight,
-                    IsInputFocused = inputNode != null && inputNode.Focused,
+                    IsInputFocused = isInputFocused,
                     ChatName = chatName,
                     DraftText = draftText,
                     Messages = messages,
