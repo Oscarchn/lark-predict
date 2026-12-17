@@ -373,6 +373,15 @@ namespace LarkPredictWin
                 probeSetup.Close();
                 if (!setupUiOk) throw new Exception("SetupWindow instantiation failed");
 
+                var probeBadge = new ChatBadgeWindow();
+                bool badgeFoldOk = !probeBadge.IsExpanded;
+                probeBadge.SetExpanded(true, false);
+                badgeFoldOk = badgeFoldOk && probeBadge.IsExpanded;
+                probeBadge.SetExpanded(false, false);
+                badgeFoldOk = badgeFoldOk && !probeBadge.IsExpanded;
+                probeBadge.Close();
+                if (!badgeFoldOk) throw new Exception("ChatBadgeWindow collapse state check failed");
+
                 // 9. Live UIA reader + bubble speaker classification check
                 var reader = new FeishuUiaReader();
                 reader.EnsureInitialized();
@@ -407,7 +416,7 @@ namespace LarkPredictWin
 
                 string report = "SELF_TEST_OK version=" + AppMeta.Version
                     + " flavor=" + AppMeta.BuildFlavor.Replace(" ", "_")
-                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true autoSendGuard=true uia=" + liveInfo;
+                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true autoSendGuard=true uia=" + liveInfo;
                 File.WriteAllText(Path.Combine(AppPaths.DataDir, "self-test.txt"), report, System.Text.Encoding.UTF8);
                 AppLog.Info(report);
                 return 0;
