@@ -19,6 +19,7 @@ namespace LarkPredictWin
     {
         private readonly AppConfig _cfg;
         private readonly LlmClient _llm;
+        private readonly LarkCliClient _larkCli;
         private readonly Func<string> _getLatestChatName;
         private readonly Func<string> _onCopyDiagnostics;
         private readonly Action<AppConfig> _onSaved;
@@ -31,6 +32,7 @@ namespace LarkPredictWin
         private TextBlock _keyStatusText;
         private Button _testBtn;
         private TextBlock _testStatusText;
+        private LarkCliSetupCard _larkCliCard;
         private TextBox _selfNameBox;
         private TextBox _roleBox;
 
@@ -41,6 +43,8 @@ namespace LarkPredictWin
 
         // Advanced: Model & Network
         private ComboBox _modelCombo;
+        private TextBox _reactionModelBox;
+        private TextBox _continuationModelBox;
         private TextBox _baseUrlBox;
         private TextBox _proxyBox;
 
@@ -60,6 +64,8 @@ namespace LarkPredictWin
         // Advanced: Appearance, Whitelist & System
         private ComboBox _overlayThemeCombo;
         private ComboBox _adoptActionCombo;
+        private CheckBox _emojiReactionsCheck;
+        private CheckBox _typingContinuationCheck;
         private CheckBox _whitelistCheck;
         private CheckBox _visionCheck;
         private CheckBox _alwaysVisionCheck;
@@ -73,6 +79,7 @@ namespace LarkPredictWin
         public SetupWindow(
             AppConfig cfg,
             LlmClient llm,
+            LarkCliClient larkCli,
             Func<string> getLatestChatName,
             Func<string> onCopyDiagnostics,
             Action<AppConfig> onSaved,
@@ -81,6 +88,7 @@ namespace LarkPredictWin
         {
             _cfg = cfg;
             _llm = llm;
+            _larkCli = larkCli ?? new LarkCliClient();
             _getLatestChatName = getLatestChatName;
             _onCopyDiagnostics = onCopyDiagnostics;
             _onSaved = onSaved;
@@ -104,6 +112,7 @@ namespace LarkPredictWin
 
             BuildUi();
             LoadValues();
+            if (_larkCliCard != null) _larkCliCard.RefreshStatusAsync();
         }
 
         private void BuildUi()
@@ -227,8 +236,21 @@ namespace LarkPredictWin
             body.Children.Add(sec1);
             body.Children.Add(WashiTheme.CreateHairlineH(new Thickness(0, 16, 0, 14)));
 
-            // === PRIMARY 02: OPTIONAL PERSONALIZATION ===
-            var sec2 = CreateEditorialSection("02 · OPTIONAL STYLE", "个人偏好（选填，留空也能直接使用）");
+            // === PRIMARY 02: OPTIONAL LARK-CLI ENHANCEMENT ===
+            var secCli = CreateEditorialSection("02 · FEISHU ENHANCEMENT", "飞书连接与表情水滴（可选）");
+            _larkCliCard = new LarkCliSetupCard(_larkCli, _cfg, false, st =>
+            {
+                if (st != null && !string.IsNullOrEmpty(st.UserName) && string.IsNullOrWhiteSpace(_selfNameBox.Text))
+                {
+                    _selfNameBox.Text = st.UserName;
+                }
+            });
+            secCli.Children.Add(_larkCliCard);
+            body.Children.Add(secCli);
+            body.Children.Add(WashiTheme.CreateHairlineH(new Thickness(0, 8, 0, 14)));
+
+            // === PRIMARY 03: OPTIONAL PERSONALIZATION ===
+            var sec2 = CreateEditorialSection("03 · OPTIONAL STYLE", "个人偏好（选填，留空也能直接使用）");
             _selfNameBox = MakeTextBox();
             sec2.Children.Add(MakeFieldLabel("你的飞书显示名（如：张三 / Zhang San，帮助群聊更精准认出自己）"));
             sec2.Children.Add(_selfNameBox);
@@ -273,6 +295,14 @@ namespace LarkPredictWin
             _modelCombo = MakeComboBox(true);
             advModel.Children.Add(MakeFieldLabel("实时预测模型（建议选速度快的轻量模型，支持手填）"));
             advModel.Children.Add(_modelCombo);
+
+            _reactionModelBox = MakeTextBox();
+            advModel.Children.Add(MakeFieldLabel("表情水滴匹配模型（留空自动复用上方主模型；支持独立填更快的轻量模型）"));
+            advModel.Children.Add(_reactionModelBox);
+
+            _continuationModelBox = MakeTextBox();
+            advModel.Children.Add(MakeFieldLabel("打字停顿 Tab 续写模型（留空自动复用上方主模型）"));
+            advModel.Children.Add(_continuationModelBox);
 
             _baseUrlBox = MakeTextBox();
             advModel.Children.Add(MakeFieldLabel("API Base URL（自动兼容 /chat/completions 与 /responses）"));
@@ -346,10 +376,14 @@ namespace LarkPredictWin
             advBehavior.Children.Add(MakeFieldLabel("选中建议后"));
             advBehavior.Children.Add(_adoptActionCombo);
 
+            _emojiReactionsCheck = MakeCheckBox("开启飞书一键表情水滴（仅在上方已连接 lark-cli 时生效，表情与文本完全独立并发）");
+            _typingContinuationCheck = MakeCheckBox("开启打字停顿 Tab 续写（停顿 ~400ms 后生成半句补全，按 Tab 无痕填入，绝不自动发送）");
             _whitelistCheck = MakeCheckBox("仅对白名单会话自动弹出（默认开启省 Token；可在飞书右上小插件一键加白名单）");
             _visionCheck = MakeCheckBox("遇到图片/卡片时，内存截聊天区小图给支持视觉的模型（绝不写硬盘）");
             _alwaysVisionCheck = MakeCheckBox("总是附带聊天区截图（仅建议配多模态模型使用）");
             _mockCheck = MakeCheckBox("演示模式 Mock（不调模型、0 Token，可先试悬浮条与无痕粘贴手感）");
+            advBehavior.Children.Add(_emojiReactionsCheck);
+            advBehavior.Children.Add(_typingContinuationCheck);
             advBehavior.Children.Add(_whitelistCheck);
             advBehavior.Children.Add(_visionCheck);
             advBehavior.Children.Add(_alwaysVisionCheck);
@@ -527,6 +561,8 @@ namespace LarkPredictWin
                 SelectComboByTag(_providerCombo, _cfg.ProviderId);
                 var mainPreset = SelectedPreset(_providerCombo);
                 ApplyPresetModels(_modelCombo, mainPreset, _cfg.Model);
+                _reactionModelBox.Text = _cfg.ReactionModel ?? "";
+                _continuationModelBox.Text = _cfg.ContinuationModel ?? "";
                 _baseUrlBox.Text = string.IsNullOrWhiteSpace(_cfg.BaseUrl) ? mainPreset.DefaultBaseUrl : _cfg.BaseUrl;
                 _proxyBox.Text = _cfg.ProxyUrl ?? "";
                 RefreshKeyStatus(_keyStatusText, mainPreset.Id, mainPreset.KeyHint);
@@ -546,6 +582,8 @@ namespace LarkPredictWin
                 _roleBox.Text = _cfg.UserRoleContext ?? "";
                 SelectComboByTag(_overlayThemeCombo, string.IsNullOrWhiteSpace(_cfg.OverlayThemeMode) ? "auto" : _cfg.OverlayThemeMode);
                 SelectComboByTag(_adoptActionCombo, string.IsNullOrWhiteSpace(_cfg.AdoptAction) ? "fill" : _cfg.AdoptAction);
+                _emojiReactionsCheck.IsChecked = _cfg.EmojiReactionsEnabled;
+                _typingContinuationCheck.IsChecked = _cfg.TypingContinuationEnabled;
                 _whitelistCheck.IsChecked = _cfg.WhitelistOnly;
                 _visionCheck.IsChecked = _cfg.VisualFallbackEnabled;
                 _alwaysVisionCheck.IsChecked = _cfg.AlwaysAttachScreenshot;
@@ -734,7 +772,17 @@ namespace LarkPredictWin
             _cfg.ProviderKind = preset.Kind;
             _cfg.BaseUrl = (_baseUrlBox.Text ?? "").Trim();
             _cfg.Model = (_modelCombo.Text ?? "").Trim();
+            _cfg.ReactionModel = (_reactionModelBox.Text ?? "").Trim();
+            _cfg.ContinuationModel = (_continuationModelBox.Text ?? "").Trim();
             _cfg.ProxyUrl = (_proxyBox.Text ?? "").Trim();
+            if (_larkCliCard != null)
+            {
+                _cfg.LarkCliEnabled = _larkCliCard.ConnectChecked;
+                if (!string.IsNullOrEmpty(_larkCliCard.DetectedBinaryPath))
+                    _cfg.LarkCliPath = _larkCliCard.DetectedBinaryPath;
+            }
+            _cfg.EmojiReactionsEnabled = _emojiReactionsCheck.IsChecked == true;
+            _cfg.TypingContinuationEnabled = _typingContinuationCheck.IsChecked == true;
 
             _cfg.EvolutionEnabled = _evolutionEnableCheck.IsChecked == true;
             _cfg.EvolutionModel = (_expertModelCombo.Text ?? "").Trim();

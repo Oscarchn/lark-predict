@@ -42,6 +42,7 @@ namespace LarkPredictWin
         public static readonly Color DarkInkMutedColor = Color.FromRgb(0x8E, 0x88, 0x7D);           // #8E887D
         public static readonly Color DarkSuccessColor = Color.FromRgb(0x78, 0xB8, 0x8E);            // Muted Sage
         public static readonly Color DarkWarningColor = Color.FromRgb(0xDF, 0xAE, 0x5B);            // Warm Ochre
+        public static readonly Color DarkDangerColor = Color.FromRgb(0xE0, 0x7A, 0x6F);             // Warm Terracotta Light
 
         // --- Frozen Brushes ---
         public static readonly SolidColorBrush InkPrimary = Freeze(InkPrimaryColor);
@@ -68,6 +69,7 @@ namespace LarkPredictWin
         public static readonly SolidColorBrush DarkInkMuted = Freeze(DarkInkMutedColor);
         public static readonly SolidColorBrush DarkSuccess = Freeze(DarkSuccessColor);
         public static readonly SolidColorBrush DarkWarning = Freeze(DarkWarningColor);
+        public static readonly SolidColorBrush DarkDanger = Freeze(DarkDangerColor);
 
         public static readonly FontFamily BodyFont = new FontFamily("Microsoft YaHei UI");
         public static readonly FontFamily LabelFont = new FontFamily("Segoe UI");

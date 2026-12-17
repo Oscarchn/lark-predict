@@ -330,12 +330,86 @@ public enum CancellationCheck {
     }
 }
 
+/// Independent status of the text suggestion track.
+public enum TextTrackState: Equatable, Sendable {
+    case idle
+    case loading
+    case ready([ReplySuggestion], usedVisual: Bool)
+    case failed
+}
+
+/// Independent status of the emoji reaction droplet track.
+public enum ReactionTrackState: Equatable, Sendable {
+    case disabled
+    case loading
+    case ready([ReactionSuggestion])
+    case failed
+}
+
+/// Decoupled dual-track state allowing text suggestions and reaction droplets
+/// to arrive, render, and fail independently without blocking or cancelling each other.
+public struct DualTrackOverlayState: Equatable, Sendable {
+    public var text: TextTrackState
+    public var reaction: ReactionTrackState
+
+    public init(text: TextTrackState = .idle, reaction: ReactionTrackState = .disabled) {
+        self.text = text
+        self.reaction = reaction
+    }
+
+    public var suggestions: [ReplySuggestion] {
+        if case .ready(let items, _) = text { return items }
+        return []
+    }
+
+    public var reactions: [ReactionSuggestion] {
+        if case .ready(let items) = reaction { return items }
+        return []
+    }
+
+    public var usedVisual: Bool {
+        if case .ready(_, let vis) = text { return vis }
+        return false
+    }
+
+    public var isAnyLoading: Bool {
+        text == .loading || reaction == .loading
+    }
+
+    public var isVisible: Bool {
+        toOverlayDisplayState() != .hidden
+    }
+
+    public func toOverlayDisplayState() -> OverlayDisplayState {
+        let readyReactions = reactions
+        let reactionLoading = (reaction == .loading)
+
+        switch text {
+        case .ready(let items, let vis) where !items.isEmpty:
+            return .suggestions(items, reactions: readyReactions, usedVisual: vis, reactionsLoading: reactionLoading)
+        case .loading:
+            if !readyReactions.isEmpty {
+                return .loadingWithReactions(readyReactions)
+            }
+            return .loading
+        case .idle, .failed, .ready:
+            if !readyReactions.isEmpty {
+                return .suggestions([], reactions: readyReactions, usedVisual: false, reactionsLoading: false)
+            }
+            if reactionLoading {
+                return .loading
+            }
+            return .hidden
+        }
+    }
+}
+
 /// Overlay display state rendered by `OverlayPanelController`.
 public enum OverlayDisplayState: Equatable, Sendable {
     case hidden
     case loading
     case loadingWithReactions([ReactionSuggestion])
-    case suggestions([ReplySuggestion], reactions: [ReactionSuggestion] = [], usedVisual: Bool)
+    case suggestions([ReplySuggestion], reactions: [ReactionSuggestion] = [], usedVisual: Bool, reactionsLoading: Bool = false)
     case continuation(String)
     case reactionFeedback(ReactionFeedbackState)
 }

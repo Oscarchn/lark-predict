@@ -33,6 +33,9 @@ namespace LarkPredictWin
         [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
 
         public event Action<int, bool> OnSelectSuggestion;
+        public event Action<ReactionSuggestion> OnSelectReaction;
+        public event Action OnUndoReaction;
+        public event Action<string> OnAcceptContinuation;
         public event Action OnRefreshClicked;
         public event Action OnDismissClicked;
         public event Action OnOpenSetupClicked;
@@ -90,7 +93,13 @@ namespace LarkPredictWin
         public void ShowLoading(string modelLabel, FeishuChatSnapshot snap, bool useDark)
         {
             _rootRow.Children.Clear();
+            _rootRow.Children.Add(BuildThinkingShell(modelLabel, useDark));
+            _rootRow.Children.Add(CreateUtilityCluster(false, useDark));
+            ShowAtSnapshot(snap);
+        }
 
+        private static Border BuildThinkingShell(string modelLabel, bool useDark)
+        {
             var shell = CreateShell(useDark);
             var inner = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
@@ -115,10 +124,328 @@ namespace LarkPredictWin
             });
 
             shell.Child = inner;
+            return shell;
+        }
+
+        /// <summary>
+        /// Decoupled dual-track renderer: renders whichever track (emoji droplets / text pills)
+        /// arrives first without blocking. Reserves a fixed 96 DIP left slot while reactions are
+        /// still loading alongside ready text so text pills never shift horizontally.
+        /// </summary>
+        public void ShowDualTrack(DualTrackOverlayState state, string modelLabel, FeishuChatSnapshot snap, bool useDark, bool sendsOnClick)
+        {
+            _rootRow.Children.Clear();
+            if (state == null || !state.ShouldBeVisible)
+            {
+                HideBar();
+                return;
+            }
+
+            bool hasTextOrLoading = state.HasText || state.IsTextLoading;
+
+            // Left track: Emoji reaction droplets OR fixed-width loading reservation slot
+            if (state.HasReactions)
+            {
+                var rxShell = BuildReactionShell(state.Reactions, useDark);
+                if (hasTextOrLoading) rxShell.Margin = new Thickness(0, 0, 6, 0);
+                _rootRow.Children.Add(rxShell);
+            }
+            else if (state.IsReactionLoading && (state.HasText || !state.IsTextLoading))
+            {
+                var rxPlaceholder = BuildReactionLoadingPlaceholder(useDark);
+                if (hasTextOrLoading) rxPlaceholder.Margin = new Thickness(0, 0, 6, 0);
+                _rootRow.Children.Add(rxPlaceholder);
+            }
+
+            // Middle track: Text reply pills OR compact Thinking shell
+            if (state.HasText)
+            {
+                _rootRow.Children.Add(BuildSuggestionsShell(state.Suggestions, state.UsedVisual, state.IsMock, useDark, sendsOnClick));
+            }
+            else if (state.IsTextLoading)
+            {
+                _rootRow.Children.Add(BuildThinkingShell(modelLabel, useDark));
+            }
+
+            _rootRow.Children.Add(CreateUtilityCluster(state.HasText || state.HasReactions, useDark));
+            ShowAtSnapshot(snap);
+        }
+
+        /// <summary>
+        /// Renders Tab inline typing continuation pill (paste-only, never auto-sends).
+        /// </summary>
+        public void ShowContinuation(string suffix, FeishuChatSnapshot snap, bool useDark)
+        {
+            _rootRow.Children.Clear();
+            if (string.IsNullOrWhiteSpace(suffix))
+            {
+                HideBar();
+                return;
+            }
+
+            var shell = CreateShell(useDark);
+            shell.Padding = new Thickness(5, 3, 6, 3);
+
+            Brush pillBg = useDark ? WashiTheme.DarkSurfacePill : WashiTheme.SurfacePaperPure;
+            Brush pillBorder = useDark ? WashiTheme.DarkBorderRim : WashiTheme.InkSecondary;
+            Brush textFg = useDark ? WashiTheme.DarkInkPrimary : WashiTheme.InkPrimary;
+            Brush labelFg = useDark ? WashiTheme.DarkInkMuted : WashiTheme.InkMuted;
+            Brush keyBg = useDark ? WashiTheme.DarkSurfaceSumi : WashiTheme.SurfaceSand;
+            Brush keyFg = useDark ? WashiTheme.DarkInkSecondary : WashiTheme.InkSecondary;
+            Brush hoverBg = useDark ? WashiTheme.DarkInkPrimary : WashiTheme.InkPrimary;
+            Brush hoverText = useDark ? WashiTheme.InkPrimary : WashiTheme.SurfaceWashi;
+
+            var keyText = new TextBlock
+            {
+                Text = "Tab",
+                Foreground = keyFg,
+                FontFamily = WashiTheme.MonoFont,
+                FontSize = 10,
+                FontWeight = FontWeights.SemiBold
+            };
+            var keyBadge = new Border
+            {
+                CornerRadius = new CornerRadius(4),
+                Background = keyBg,
+                Padding = new Thickness(5, 1, 5, 1),
+                Margin = new Thickness(0, 0, 7, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = keyText
+            };
+            var tagText = new TextBlock
+            {
+                Text = "续写",
+                Foreground = labelFg,
+                FontFamily = WashiTheme.BodyFont,
+                FontSize = 11,
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var suffixText = new TextBlock
+            {
+                Text = suffix,
+                Foreground = textFg,
+                FontFamily = WashiTheme.BodyFont,
+                FontSize = 12.5,
+                MaxWidth = 300,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            row.Children.Add(keyBadge);
+            row.Children.Add(tagText);
+            row.Children.Add(suffixText);
+
+            var pill = new Border
+            {
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(6, 1, 10, 1),
+                Background = pillBg,
+                BorderBrush = pillBorder,
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                ToolTip = "按 Tab 或点击补全到输入框（不会自动发送）",
+                Child = row
+            };
+            pill.MouseEnter += (s, e) =>
+            {
+                pill.Background = hoverBg;
+                pill.BorderBrush = hoverBg;
+                suffixText.Foreground = hoverText;
+                tagText.Foreground = useDark ? WashiTheme.InkMuted : WashiTheme.BorderTaupe;
+            };
+            pill.MouseLeave += (s, e) =>
+            {
+                pill.Background = pillBg;
+                pill.BorderBrush = pillBorder;
+                suffixText.Foreground = textFg;
+                tagText.Foreground = labelFg;
+            };
+            pill.MouseLeftButtonDown += (s, e) =>
+            {
+                e.Handled = true;
+                var h = OnAcceptContinuation;
+                if (h != null) h(suffix);
+            };
+
+            shell.Child = pill;
             _rootRow.Children.Add(shell);
             _rootRow.Children.Add(CreateUtilityCluster(false, useDark));
-
             ShowAtSnapshot(snap);
+        }
+
+        /// <summary>
+        /// Shows reaction sending / applied (+ 3s undo) / failed transient feedback bar.
+        /// </summary>
+        public void ShowReactionFeedback(string stateKind, string glyph, string message, FeishuChatSnapshot snap, bool useDark)
+        {
+            _rootRow.Children.Clear();
+            var shell = CreateShell(useDark);
+            var inner = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            Brush dotColor = string.Equals(stateKind, "applied", StringComparison.OrdinalIgnoreCase)
+                ? (useDark ? WashiTheme.DarkSuccess : WashiTheme.Success)
+                : (string.Equals(stateKind, "failed", StringComparison.OrdinalIgnoreCase)
+                    ? (useDark ? WashiTheme.DarkDanger : WashiTheme.Danger)
+                    : (useDark ? WashiTheme.DarkInkSecondary : WashiTheme.InkSecondary));
+
+            inner.Children.Add(new Border
+            {
+                Width = 6,
+                Height = 6,
+                CornerRadius = new CornerRadius(3),
+                Background = dotColor,
+                Margin = new Thickness(2, 0, 7, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            if (!string.IsNullOrEmpty(glyph))
+            {
+                inner.Children.Add(new TextBlock
+                {
+                    Text = glyph,
+                    FontFamily = new FontFamily("Segoe UI Emoji, Microsoft YaHei UI"),
+                    FontSize = 13,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 6, 0)
+                });
+            }
+
+            inner.Children.Add(new TextBlock
+            {
+                Text = message ?? "",
+                Foreground = useDark ? WashiTheme.DarkInkPrimary : WashiTheme.InkPrimary,
+                FontFamily = WashiTheme.BodyFont,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 4, 0)
+            });
+
+            if (string.Equals(stateKind, "applied", StringComparison.OrdinalIgnoreCase))
+            {
+                var undoChip = CreateInvertedChip("撤销", useDark, () =>
+                {
+                    var h = OnUndoReaction;
+                    if (h != null) h();
+                });
+                undoChip.Margin = new Thickness(6, 0, 2, 0);
+                inner.Children.Add(undoChip);
+            }
+
+            shell.Child = inner;
+            _rootRow.Children.Add(shell);
+            _rootRow.Children.Add(CreateUtilityCluster(false, useDark));
+            ShowAtSnapshot(snap);
+        }
+
+        private Border BuildReactionShell(List<ReactionSuggestion> reactions, bool useDark)
+        {
+            var shell = CreateShell(useDark);
+            shell.Padding = new Thickness(4, 3, 5, 3);
+
+            Brush pillBg = useDark ? WashiTheme.DarkSurfacePill : WashiTheme.SurfacePaperPure;
+            Brush pillBorder = useDark ? WashiTheme.DarkBorderRim : WashiTheme.InkSecondary;
+            Brush textFg = useDark ? WashiTheme.DarkInkPrimary : WashiTheme.InkPrimary;
+            Brush hoverBg = useDark ? WashiTheme.DarkInkPrimary : WashiTheme.InkPrimary;
+            Brush hoverText = useDark ? WashiTheme.InkPrimary : WashiTheme.SurfaceWashi;
+
+            var panel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            for (int i = 0; i < reactions.Count && i < 3; i++)
+            {
+                var rx = reactions[i];
+                var glyphText = new TextBlock
+                {
+                    Text = rx.DisplayGlyph ?? "👍",
+                    FontFamily = new FontFamily("Segoe UI Emoji, Microsoft YaHei UI"),
+                    FontSize = 12.5,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 4, 0)
+                };
+                var lblText = new TextBlock
+                {
+                    Text = rx.Label ?? "",
+                    Foreground = textFg,
+                    FontFamily = WashiTheme.BodyFont,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.Medium,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                row.Children.Add(glyphText);
+                if (!string.IsNullOrEmpty(rx.Label)) row.Children.Add(lblText);
+
+                var droplet = new Border
+                {
+                    CornerRadius = new CornerRadius(14),
+                    Padding = new Thickness(7, 1, 8, 1),
+                    Margin = new Thickness(i == 0 ? 0 : 4, 0, 0, 0),
+                    Background = pillBg,
+                    BorderBrush = pillBorder,
+                    BorderThickness = new Thickness(1),
+                    Cursor = Cursors.Hand,
+                    Focusable = false,
+                    SnapsToDevicePixels = true,
+                    ToolTip = "点击一键表态：" + rx.DisplayGlyph + " " + rx.Label + "（3秒内可撤销）",
+                    Child = row
+                };
+                droplet.MouseEnter += (s, e) =>
+                {
+                    droplet.Background = hoverBg;
+                    droplet.BorderBrush = hoverBg;
+                    lblText.Foreground = hoverText;
+                };
+                droplet.MouseLeave += (s, e) =>
+                {
+                    droplet.Background = pillBg;
+                    droplet.BorderBrush = pillBorder;
+                    lblText.Foreground = textFg;
+                };
+                droplet.MouseLeftButtonDown += (s, e) =>
+                {
+                    e.Handled = true;
+                    var h = OnSelectReaction;
+                    if (h != null) h(rx);
+                };
+                panel.Children.Add(droplet);
+            }
+
+            shell.Child = panel;
+            return shell;
+        }
+
+        private static Border BuildReactionLoadingPlaceholder(bool useDark)
+        {
+            var shell = CreateShell(useDark);
+            shell.Width = 96;
+            shell.Padding = new Thickness(8, 3, 8, 3);
+            var row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Brush muted = useDark ? WashiTheme.DarkInkMuted : WashiTheme.InkMuted;
+            row.Children.Add(new Border
+            {
+                Width = 5,
+                Height = 5,
+                CornerRadius = new CornerRadius(2.5),
+                Background = muted,
+                Opacity = 0.7,
+                Margin = new Thickness(0, 0, 5, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            row.Children.Add(new TextBlock
+            {
+                Text = "匹配表情…",
+                Foreground = muted,
+                FontFamily = WashiTheme.BodyFont,
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            shell.Child = row;
+            return shell;
         }
 
         public void ShowNotice(string text, bool offerSetup, FeishuChatSnapshot snap, bool useDark)
@@ -162,13 +489,19 @@ namespace LarkPredictWin
 
         public void ShowSuggestions(List<ReplySuggestion> suggestions, bool usedVisual, bool isMock, FeishuChatSnapshot snap, bool useDark, bool sendsOnClick)
         {
-            _rootRow.Children.Clear();
-            if (suggestions == null || suggestions.Count == 0)
+            var st = new DualTrackOverlayState
             {
-                HideBar();
-                return;
-            }
+                TextStatus = (suggestions != null && suggestions.Count > 0) ? TextTrackStatus.Ready : TextTrackStatus.Idle,
+                Suggestions = suggestions ?? new List<ReplySuggestion>(),
+                UsedVisual = usedVisual,
+                IsMock = isMock,
+                ReactionStatus = ReactionTrackStatus.Disabled
+            };
+            ShowDualTrack(st, "", snap, useDark, sendsOnClick);
+        }
 
+        private Border BuildSuggestionsShell(List<ReplySuggestion> suggestions, bool usedVisual, bool isMock, bool useDark, bool sendsOnClick)
+        {
             var mainShell = CreateShell(useDark);
             mainShell.Padding = new Thickness(5, 4, 6, 4);
 
@@ -339,10 +672,7 @@ namespace LarkPredictWin
             }
 
             mainShell.Child = listPanel;
-            _rootRow.Children.Add(mainShell);
-            _rootRow.Children.Add(CreateUtilityCluster(true, useDark));
-
-            ShowAtSnapshot(snap);
+            return mainShell;
         }
 
         private static Border CreateShell(bool useDark)

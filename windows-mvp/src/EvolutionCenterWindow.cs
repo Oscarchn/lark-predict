@@ -185,7 +185,7 @@ namespace LarkPredictWin
 
             string expertModel = cfg.EffectiveEvolutionModel();
             _headerMicro.Text = WashiTheme.SpaceOutUppercase("STRATEGY EVOLUTION · POLICY V" + policy.Version);
-            _headerSubtitle.Text = string.Format("体检专家：{0}  ·  本地学习：{1}  ·  绝不自动发送消息",
+            _headerSubtitle.Text = string.Format("体检专家：{0}  ·  本地学习：{1}  ·  默认仅填入输入框",
                 string.IsNullOrEmpty(expertModel) ? "(未配置)" : expertModel,
                 cfg.EvolutionEnabled ? "已开启" : "已暂停（可在设置中开启）");
 
@@ -212,14 +212,21 @@ namespace LarkPredictWin
             }
 
             // === 4-COLUMN EDITORIAL HAIRLINE METRICS + BAUHAUS WEIGHT GAUGE ===
-            _contentRoot.Children.Add(BuildBauhausMetricsGrid(cfg, sum));
+            _contentRoot.Children.Add(BuildBauhausMetricsGrid(cfg, policy, sum));
             _contentRoot.Children.Add(WashiTheme.CreateHairlineH(new Thickness(0, 18, 0, 18)));
 
             // === PENDING PROPOSAL PRINT CARD ===
             var pending = runs.FirstOrDefault(r => r.Status == "pending" && r.Proposal != null && r.Proposal.ShouldUpdate);
             if (pending != null)
             {
-                _contentRoot.Children.Add(BuildPendingProposalCard(pending));
+                _contentRoot.Children.Add(BuildPendingProposalCard(pending, policy));
+                _contentRoot.Children.Add(WashiTheme.CreateHairlineH(new Thickness(0, 18, 0, 18)));
+            }
+
+            // === 14-DAY VERSION SCOREBOARD (aligned with macOS VersionScore) ===
+            if (sum.VersionScoreboard != null && sum.VersionScoreboard.Count > 0)
+            {
+                _contentRoot.Children.Add(BuildVersionScoreboardSection(sum.VersionScoreboard, policy.Version));
                 _contentRoot.Children.Add(WashiTheme.CreateHairlineH(new Thickness(0, 18, 0, 18)));
             }
 
@@ -238,7 +245,7 @@ namespace LarkPredictWin
             _contentRoot.Children.Add(BuildHistorySection(runs));
         }
 
-        private Grid BuildBauhausMetricsGrid(AppConfig cfg, TelemetrySummary sum)
+        private Grid BuildBauhausMetricsGrid(AppConfig cfg, StrategyPolicy policy, TelemetrySummary sum)
         {
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -249,24 +256,39 @@ namespace LarkPredictWin
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            int shortPos = sum.ExactHitCount + sum.EditedHitCount + sum.AssistedSeedCount;
-            int clickedShort = sum.ExactHitCount + sum.EditedHitCount;
-            double autoRatio = cfg.EvolutionAutoTriggerSamples > 0
-                ? (double)sum.NewSamplesSinceLastEvolution / cfg.EvolutionAutoTriggerSamples
-                : 0.0;
+            int verifiedHits = sum.ExactHitCount + sum.EditedHitCount;
+            int inScope = verifiedHits + sum.ShortMissCount;
 
-            AddGaugeColumn(grid, 0, "HIT RATE", "短句采纳率",
-                sum.ReconciledTotal > 0 ? string.Format("{0:P0}", sum.ShortReplyHitRate) : "--",
+            var curRow = (sum.VersionScoreboard != null)
+                ? sum.VersionScoreboard.FirstOrDefault(r => r.Version == policy.Version)
+                : null;
+            int curInScope = curRow != null ? curRow.InScope : 0;
+            int curImpr = curRow != null ? curRow.Impressions : 0;
+            int minInScope = Math.Max(1, cfg.EvolutionMinInScopePerVersion);
+            int minImpr = Math.Max(1, cfg.EvolutionMinImpressionsPerVersion);
+            double evalRatio = Math.Max((double)curInScope / minInScope, (double)curImpr / minImpr);
+            if (evalRatio > 1.0) evalRatio = 1.0;
+
+            string hitSub = sum.ReactionHitCount > 0
+                ? string.Format("核实 {0} · 错题 {1} · 表情 {2}", verifiedHits, sum.ShortMissCount, sum.ReactionHitCount)
+                : string.Format("核实命中 {0} · 短句错题 {1}", verifiedHits, sum.ShortMissCount);
+
+            AddGaugeColumn(grid, 0, "VERIFIED HIT", "短句核实命中率",
+                inScope > 0 ? string.Format("{0:P0}", sum.ShortReplyHitRate) : "--",
                 sum.ShortReplyHitRate,
-                string.Format("命中 {0} · 错题 {1}", shortPos, sum.ShortMissCount),
+                hitSub,
                 sum.RegressionAlert ? WashiTheme.Danger : WashiTheme.InkPrimary);
 
             AddVertSep(grid, 1);
 
+            string zeroSub = sum.SelectedUnverifiedCount > 0
+                ? string.Format("直发 {0} · 微调 {1} · 未核实 {2}", sum.ExactHitCount, sum.EditedHitCount, sum.SelectedUnverifiedCount)
+                : string.Format("直发 {0} · 微调 {1}", sum.ExactHitCount, sum.EditedHitCount);
+
             AddGaugeColumn(grid, 2, "ZERO-EDIT", "零改直发率",
-                clickedShort > 0 ? string.Format("{0:P0}", sum.ZeroEditHitRate) : "--",
+                verifiedHits > 0 ? string.Format("{0:P0}", sum.ZeroEditHitRate) : "--",
                 sum.ZeroEditHitRate,
-                string.Format("直发 {0} · 微调 {1}", sum.ExactHitCount, sum.EditedHitCount),
+                zeroSub,
                 WashiTheme.InkPrimary);
 
             AddVertSep(grid, 3);
@@ -274,18 +296,139 @@ namespace LarkPredictWin
             AddGaugeColumn(grid, 4, "ESSAY SHIELD", "小作文隔离",
                 string.Format("{0} 条", sum.LongFormIsolatedCount),
                 sum.LongFormRatio,
-                string.Format("占比 {0:P0}（不拉偏短句）", sum.LongFormRatio),
+                string.Format("长文占比 {0:P0} · 不回率 {1:P0}", sum.LongFormRatio, sum.NoReplyRate),
                 WashiTheme.InkSecondary);
 
             AddVertSep(grid, 5);
 
-            AddGaugeColumn(grid, 6, "AUTO REVIEW", "体检样本池",
-                string.Format("{0}/{1}", sum.NewSamplesSinceLastEvolution, cfg.EvolutionAutoTriggerSamples),
-                autoRatio,
-                string.Format("累计核对 {0} / 曝光 {1}", sum.ReconciledTotal, sum.TotalShown),
+            AddGaugeColumn(grid, 6, "EVAL GATE", "v" + policy.Version + " 体检进度",
+                string.Format("{0}/{1}", curInScope, minInScope),
+                evalRatio,
+                string.Format("核对 {0}/{1} · 累计曝光 {2}", curImpr, minImpr, sum.TotalShown),
                 WashiTheme.InkPrimary);
 
             return grid;
+        }
+
+        private StackPanel BuildVersionScoreboardSection(List<VersionScoreRow> rows, int activeVersion)
+        {
+            var stack = new StackPanel();
+            stack.Children.Add(WashiTheme.CreateMicroLabel("VERSION SCOREBOARD · 14D", WashiTheme.InkMuted));
+            stack.Children.Add(new TextBlock
+            {
+                Text = "近 14 天分版本成绩单",
+                FontSize = 13.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = WashiTheme.InkPrimary,
+                Margin = new Thickness(0, 3, 0, 8)
+            });
+
+            foreach (var r in rows.Take(6))
+            {
+                string badgeText;
+                Brush badgeFg;
+                Brush badgeBg;
+                switch (r.Conclusion)
+                {
+                    case "better":
+                        badgeText = "改善";
+                        badgeFg = WashiTheme.Success;
+                        badgeBg = WashiTheme.SuccessBg;
+                        break;
+                    case "worse":
+                        badgeText = "变差";
+                        badgeFg = WashiTheme.Danger;
+                        badgeBg = WashiTheme.DangerBg;
+                        break;
+                    case "flat":
+                        badgeText = "持平";
+                        badgeFg = WashiTheme.InkSecondary;
+                        badgeBg = WashiTheme.SurfaceSand;
+                        break;
+                    case "modelChanged":
+                        badgeText = "换模不比";
+                        badgeFg = WashiTheme.Warning;
+                        badgeBg = WashiTheme.WarningBg;
+                        break;
+                    default:
+                        badgeText = "样本不足";
+                        badgeFg = WashiTheme.InkMuted;
+                        badgeBg = WashiTheme.SurfaceSand;
+                        break;
+                }
+
+                var cardStack = new StackPanel();
+                var topDock = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+                string verLabel = string.Format("v{0}{1}  ·  {2}",
+                    r.Version,
+                    r.Version == activeVersion ? " (当前)" : "",
+                    string.IsNullOrEmpty(r.FirstSeenDate) ? "-" : r.FirstSeenDate);
+                var verText = new TextBlock
+                {
+                    Text = verLabel,
+                    FontFamily = WashiTheme.MonoFont,
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = WashiTheme.InkPrimary,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                DockPanel.SetDock(verText, Dock.Left);
+                topDock.Children.Add(verText);
+
+                var badge = new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Background = badgeBg,
+                    Padding = new Thickness(8, 1.5, 8, 1.5),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    Child = new TextBlock
+                    {
+                        Text = badgeText,
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = badgeFg
+                    }
+                };
+                topDock.Children.Add(badge);
+                cardStack.Children.Add(topDock);
+
+                string detail = string.Format("核对 {0} · 采纳 {1:P0} · 不回 {2:P0} · 核实命中 {3}/{4} · 未核实点选 {5} · 表情命中 {6} · 模型 {7}",
+                    r.Impressions, r.AdoptionRate, r.NoReplyRate, r.VerifiedHits, r.InScope,
+                    r.SelectedUnverified, r.ReactionHits,
+                    string.IsNullOrEmpty(r.DominantModel) ? "-" : r.DominantModel);
+                cardStack.Children.Add(new TextBlock
+                {
+                    Text = detail,
+                    FontSize = 11.5,
+                    Foreground = WashiTheme.InkSecondary,
+                    TextWrapping = TextWrapping.Wrap
+                });
+
+                if (r.GateSuppressed != null && r.GateSuppressed.Count > 0)
+                {
+                    var gateStr = string.Join(" / ", r.GateSuppressed.Select(kv => kv.Key + ":" + kv.Value));
+                    cardStack.Children.Add(new TextBlock
+                    {
+                        Text = "门控拦截：" + gateStr,
+                        FontSize = 10.5,
+                        Foreground = WashiTheme.InkMuted,
+                        Margin = new Thickness(0, 2, 0, 0),
+                        TextWrapping = TextWrapping.Wrap
+                    });
+                }
+
+                stack.Children.Add(new Border
+                {
+                    Background = WashiTheme.SurfacePaperPure,
+                    BorderBrush = r.Version == activeVersion ? WashiTheme.InkPrimary : WashiTheme.BorderHairline,
+                    BorderThickness = new Thickness(r.Version == activeVersion ? 1.2 : 1.0),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(11, 8, 11, 8),
+                    Margin = new Thickness(0, 0, 0, 7),
+                    Child = cardStack
+                });
+            }
+            return stack;
         }
 
         private static void AddVertSep(Grid grid, int col)
@@ -332,8 +475,10 @@ namespace LarkPredictWin
             grid.Children.Add(stack);
         }
 
-        private Border BuildPendingProposalCard(EvolutionRunRecord run)
+        private Border BuildPendingProposalCard(EvolutionRunRecord run, StrategyPolicy currentPolicy)
         {
+            var review = StrategyProposalValidator.Validate(run.Proposal, currentPolicy, true);
+
             var stack = new StackPanel();
             var topRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
             var micro = WashiTheme.CreateMicroLabel("PENDING PROPOSAL · #" + run.RunId + " · " + run.Proposal.Confidence, WashiTheme.InkPrimary);
@@ -372,18 +517,18 @@ namespace LarkPredictWin
                 });
             }
 
-            var patchLines = DescribePatch(run.Proposal.Patch);
-            if (patchLines.Count > 0)
+            if (review.Differences != null && review.Differences.Count > 0)
             {
+                var diffLines = review.Differences.Select(d => "• " + d).ToList();
                 var box = new Border
                 {
                     Background = WashiTheme.SurfaceSand,
                     CornerRadius = new CornerRadius(6),
                     Padding = new Thickness(12, 9, 12, 9),
-                    Margin = new Thickness(0, 0, 0, 12),
+                    Margin = new Thickness(0, 0, 0, 10),
                     Child = new TextBlock
                     {
-                        Text = string.Join(Environment.NewLine, patchLines),
+                        Text = string.Join(Environment.NewLine, diffLines),
                         TextWrapping = TextWrapping.Wrap,
                         FontSize = 12,
                         Foreground = WashiTheme.InkPrimary,
@@ -393,12 +538,24 @@ namespace LarkPredictWin
                 stack.Children.Add(box);
             }
 
+            if (!review.Valid)
+            {
+                string errText = "✕ 确定性校验未通过，已锁定批准（请忽略此提案或重新体检）：" + Environment.NewLine
+                    + string.Join(Environment.NewLine, review.Errors.Select(e => "  • " + e));
+                stack.Children.Add(CreateInkBanner(errText, WashiTheme.DangerBg, WashiTheme.Danger, WashiTheme.Danger));
+            }
+
             var btnRow = new StackPanel { Orientation = Orientation.Horizontal };
             var approveBtn = WashiTheme.CreatePrimaryInkButton("批准并热更新策略", (s, e) =>
             {
                 if (_onApproveProposal != null) _onApproveProposal(run);
             }, new Thickness(16, 6, 16, 6));
             approveBtn.Margin = new Thickness(0, 0, 8, 0);
+            if (!review.Valid)
+            {
+                approveBtn.IsEnabled = false;
+                approveBtn.Opacity = 0.45;
+            }
 
             var rejectBtn = WashiTheme.CreateGhostButton("忽略此提案", (s, e) =>
             {
@@ -411,7 +568,7 @@ namespace LarkPredictWin
             return new Border
             {
                 Background = WashiTheme.SurfacePaperPure,
-                BorderBrush = WashiTheme.InkPrimary,
+                BorderBrush = review.Valid ? WashiTheme.InkPrimary : WashiTheme.Danger,
                 BorderThickness = new Thickness(1.25),
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(16, 14, 16, 14),
@@ -438,6 +595,13 @@ namespace LarkPredictWin
             pillRow.Children.Add(CreateKeywordPill("字数上限 " + p.MaxReplyChars + " / 35"));
             pillRow.Children.Add(CreateKeywordPill("上下文 " + p.MaxContextMessages + " 条"));
             pillRow.Children.Add(CreateKeywordPill("冷却 " + p.CooldownSeconds + "s"));
+            pillRow.Children.Add(CreateKeywordPill(p.QuietModeEnabled
+                ? string.Format("自动安静 关{0}/无视{1}", p.QuietAfterDismisses, p.QuietAfterIgnores)
+                : "自动安静 关"));
+            pillRow.Children.Add(CreateKeywordPill(p.SuppressInGroupUnlessMentioned ? "群聊仅@触发" : "群聊全触发"));
+            pillRow.Children.Add(CreateKeywordPill(p.ReactionEnabled
+                ? string.Format("表情水滴 Top-{0} ({1})", p.MaxReactions, p.ReactionSensitivity)
+                : "表情水滴 关"));
             foreach (var intent in (p.IntentPresets ?? new List<string>()).Take(4))
             {
                 pillRow.Children.Add(CreateKeywordPill("意图 · " + intent));
@@ -566,25 +730,6 @@ namespace LarkPredictWin
                 }
             }
             return stack;
-        }
-
-        private static List<string> DescribePatch(PolicyPatch p)
-        {
-            var lines = new List<string>();
-            if (p == null) return lines;
-            if (p.MaxReplyChars.HasValue) lines.Add("• 短句字数上限 → " + p.MaxReplyChars.Value + " 字");
-            if (p.MaxContextMessages.HasValue) lines.Add("• 上下文消息条数 → " + p.MaxContextMessages.Value + " 条");
-            if (p.CooldownSeconds.HasValue) lines.Add("• 触发冷却 → " + p.CooldownSeconds.Value + " 秒");
-            if (p.IntentPresets != null && p.IntentPresets.Count > 0) lines.Add("• 意图槽位 → " + string.Join(" / ", p.IntentPresets));
-            if (p.ToneDirectives != null && p.ToneDirectives.Count > 0) lines.Add("• 口吻指令 → " + string.Join("；", p.ToneDirectives));
-            if (p.AvoidPhrases != null && p.AvoidPhrases.Count > 0) lines.Add("• 禁用套话 → " + string.Join("、", p.AvoidPhrases));
-            if (p.ExtraStyleSamples != null && p.ExtraStyleSamples.Count > 0) lines.Add("• 新增口吻样本 → " + string.Join(" / ", p.ExtraStyleSamples));
-            if (p.PerChatOverrides != null && p.PerChatOverrides.Count > 0)
-            {
-                foreach (var ov in p.PerChatOverrides.Take(4))
-                    lines.Add("• 单群定制 [" + ov.ChatName + "] → " + (string.IsNullOrEmpty(ov.ToneNote) ? "字数=" + ov.MaxReplyChars : ov.ToneNote));
-            }
-            return lines;
         }
 
         private static Border CreateInkBanner(string text, Brush bg, Brush border, Brush fg)

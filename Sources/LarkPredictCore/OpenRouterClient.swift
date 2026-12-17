@@ -91,17 +91,27 @@ public final class OpenRouterClient: @unchecked Sendable {
         reasoningEffort: String = "low",
         useStructuredSchema: Bool = true,
         includeReasoning: Bool = true,
-        includeTemperature: Bool = true
+        includeTemperature: Bool = true,
+        includeReactions: Bool = false
     ) throws -> Data {
         let modelId = normalizedModelId(model)
         let effort = normalizedReasoningEffort(reasoningEffort)
 
-        let jsonContract = """
+        let jsonContract: String
+        if includeReactions {
+            jsonContract = """
 
-        请严格只输出一个合法 JSON 对象（不要 Markdown 代码块、不要额外解释），字段格式如下：
-        {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}],"reactions":[{"emojiType":"OK","label":"收到"}]}
-        其中 reactions 在无需表情表态时返回空数组 []。
-        """
+            请严格只输出一个合法 JSON 对象（不要 Markdown 代码块、不要额外解释），字段格式如下：
+            {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}],"reactions":[{"emojiType":"OK","label":"收到"}]}
+            其中 reactions 在无需表情表态时返回空数组 []。
+            """
+        } else {
+            jsonContract = """
+
+            请严格只输出一个合法 JSON 对象（不要 Markdown 代码块、不要额外解释），字段格式如下：
+            {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}]}
+            """
+        }
         let fullSystemPrompt = systemInstruction + jsonContract
 
         let userContent: Any
@@ -146,6 +156,39 @@ public final class OpenRouterClient: @unchecked Sendable {
             ]
         }
         if useStructuredSchema {
+            var properties: [String: Any] = [
+                "suggestions": [
+                    "type": "array",
+                    "items": [
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": [
+                            "label": ["type": "string"],
+                            "text": ["type": "string"],
+                        ],
+                        "required": ["label", "text"],
+                    ],
+                ],
+            ]
+            var required: [String] = ["suggestions"]
+            if includeReactions {
+                properties["reactions"] = [
+                    "type": "array",
+                    "items": [
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": [
+                            "emojiType": [
+                                "type": "string",
+                                "enum": FeishuReactionCatalog.allowedEmojiTypes,
+                            ],
+                            "label": ["type": "string"],
+                        ],
+                        "required": ["emojiType", "label"],
+                    ],
+                ]
+                required.append("reactions")
+            }
             payload["response_format"] = [
                 "type": "json_schema",
                 "json_schema": [
@@ -154,19 +197,56 @@ public final class OpenRouterClient: @unchecked Sendable {
                     "schema": [
                         "type": "object",
                         "additionalProperties": false,
+                        "properties": properties,
+                        "required": required,
+                    ],
+                ],
+            ]
+        }
+
+        return try JSONSerialization.data(withJSONObject: payload, options: [])
+    }
+
+    public static func buildReactionRequestBody(
+        model: String,
+        systemInstruction: String,
+        userPrompt: String,
+        allowedEmojiTypes: [String] = FeishuReactionCatalog.allowedEmojiTypes,
+        useStructuredSchema: Bool = true,
+        includeReasoning: Bool = true,
+        includeTemperature: Bool = true
+    ) throws -> Data {
+        let modelId = normalizedModelId(model)
+        let emojiEnum = allowedEmojiTypes.isEmpty ? FeishuReactionCatalog.allowedEmojiTypes : allowedEmojiTypes
+        let jsonContract = """
+
+        请严格只输出一个合法 JSON 对象（不要 Markdown 代码块、不要额外解释），格式：
+        {"reactions":[{"emojiType":"OK","label":"收到"}]}
+        """
+        var payload: [String: Any] = [
+            "model": modelId,
+            "messages": [
+                ["role": "system", "content": systemInstruction + jsonContract],
+                ["role": "user", "content": userPrompt],
+            ],
+            "max_tokens": 256,
+        ]
+        if includeTemperature {
+            payload["temperature"] = 0.2
+        }
+        if includeReasoning {
+            payload["reasoning"] = ["effort": "minimal"]
+        }
+        if useStructuredSchema {
+            payload["response_format"] = [
+                "type": "json_schema",
+                "json_schema": [
+                    "name": "lark_reaction_predictions",
+                    "strict": true,
+                    "schema": [
+                        "type": "object",
+                        "additionalProperties": false,
                         "properties": [
-                            "suggestions": [
-                                "type": "array",
-                                "items": [
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "properties": [
-                                        "label": ["type": "string"],
-                                        "text": ["type": "string"],
-                                    ],
-                                    "required": ["label", "text"],
-                                ],
-                            ],
                             "reactions": [
                                 "type": "array",
                                 "items": [
@@ -175,7 +255,7 @@ public final class OpenRouterClient: @unchecked Sendable {
                                     "properties": [
                                         "emojiType": [
                                             "type": "string",
-                                            "enum": FeishuReactionCatalog.allowedEmojiTypes,
+                                            "enum": emojiEnum,
                                         ],
                                         "label": ["type": "string"],
                                     ],
@@ -183,12 +263,11 @@ public final class OpenRouterClient: @unchecked Sendable {
                                 ],
                             ],
                         ],
-                        "required": ["suggestions", "reactions"],
+                        "required": ["reactions"],
                     ],
                 ],
             ]
         }
-
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
@@ -287,6 +366,84 @@ public final class OpenRouterClient: @unchecked Sendable {
         )
         AppLog.info("OpenRouter reply model=\(metrics.model) effort=\(effort) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms reactions=\(parsed.reactions.count) visual=\(metrics.usedVisualContext) tokens(p=\(metrics.promptTokens),t=\(metrics.thoughtsTokens),c=\(metrics.candidateTokens))")
         return (parsed.suggestions, parsed.reactions, metrics)
+    }
+
+    public func predictReactions(
+        apiKey: String,
+        baseURL: String = LarkPredictConfig.defaultOpenRouterBaseURL,
+        model: String = LarkPredictConfig.openRouterMuseEmberFreeModel,
+        systemInstruction: String,
+        userPrompt: String,
+        allowedEmojiTypes: [String] = FeishuReactionCatalog.allowedEmojiTypes
+    ) async throws -> (reactions: [ReactionSuggestion], metrics: PredictionMetrics) {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw OpenRouterClientError.missingAPIKey
+        }
+        guard let url = Self.chatCompletionsURL(baseURL: baseURL) else {
+            throw OpenRouterClientError.invalidEndpoint
+        }
+
+        let modelId = Self.normalizedModelId(model)
+        var useSchema = true
+        var includeReasoning = true
+        var includeTemp = true
+        let started = ContinuousClock.now
+        var responseData: Data?
+        var statusCode = 0
+
+        for attempt in 0..<4 {
+            let bodyData = try Self.buildReactionRequestBody(
+                model: modelId,
+                systemInstruction: systemInstruction,
+                userPrompt: userPrompt,
+                allowedEmojiTypes: allowedEmojiTypes,
+                useStructuredSchema: useSchema,
+                includeReasoning: includeReasoning,
+                includeTemperature: includeTemp
+            )
+            do {
+                let (data, code) = try await postWithTransientRetry(url: url, apiKey: trimmedKey, bodyData: bodyData)
+                responseData = data
+                statusCode = code
+                break
+            } catch let OpenRouterClientError.httpError(code, msg) where code == 400 && attempt < 3 {
+                let lower = msg.lowercased()
+                if useSchema && (lower.contains("schema") || lower.contains("response_format") || lower.contains("strict")) {
+                    useSchema = false
+                    continue
+                }
+                if includeReasoning && lower.contains("reasoning") {
+                    includeReasoning = false
+                    continue
+                }
+                if includeTemp && lower.contains("temperature") {
+                    includeTemp = false
+                    continue
+                }
+                throw OpenRouterClientError.httpError(statusCode: code, message: msg)
+            }
+        }
+
+        guard let data = responseData else {
+            throw OpenRouterClientError.emptyResponse
+        }
+        let elapsedMs = Int(started.duration(to: .now).components.seconds * 1000)
+            + Int(started.duration(to: .now).components.attoseconds / 1_000_000_000_000_000)
+
+        let parsed = try Self.parseChatCompletionsReactionsEnvelope(from: data)
+        let metrics = PredictionMetrics(
+            model: modelId,
+            thinkingLevel: "MINIMAL",
+            elapsedMs: elapsedMs,
+            httpStatus: statusCode,
+            promptTokens: parsed.promptTokens,
+            thoughtsTokens: parsed.thoughtsTokens,
+            candidateTokens: parsed.candidateTokens,
+            usedVisualContext: false
+        )
+        AppLog.info("OpenRouter reactions model=\(metrics.model) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms count=\(parsed.reactions.count)")
+        return (parsed.reactions, metrics)
     }
 
     public func testConnection(
@@ -445,6 +602,36 @@ public final class OpenRouterClient: @unchecked Sendable {
         }
 
         return (cleaned, reactions, promptTokens, thoughtsTokens, candidateTokens)
+    }
+
+    private struct RawReactionsOnlyJSON: Decodable {
+        let reactions: [RawSuggestionsJSON.ReactionItem]?
+    }
+
+    public static func parseChatCompletionsReactionsEnvelope(from data: Data) throws -> (
+        reactions: [ReactionSuggestion],
+        promptTokens: Int,
+        thoughtsTokens: Int,
+        candidateTokens: Int
+    ) {
+        let (rawText, promptTokens, thoughtsTokens, candidateTokens) = try extractContentAndUsage(from: data)
+        let cleanedText = extractJSONObject(stripMarkdownCodeFences(rawText))
+        guard let innerData = cleanedText.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(RawReactionsOnlyJSON.self, from: innerData) else {
+            throw OpenRouterClientError.malformedJSON
+        }
+
+        var seenEmojis = Set<String>()
+        var reactions: [ReactionSuggestion] = []
+        for item in decoded.reactions ?? [] {
+            guard let canonical = FeishuReactionCatalog.normalize(item.emojiType),
+                  seenEmojis.insert(canonical).inserted else {
+                continue
+            }
+            reactions.append(ReactionSuggestion(emojiType: canonical, label: item.label))
+            if reactions.count >= 3 { break }
+        }
+        return (reactions, promptTokens, thoughtsTokens, candidateTokens)
     }
 
     public static func extractContentAndUsage(from data: Data) throws -> (String, Int, Int, Int) {

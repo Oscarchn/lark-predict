@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,6 +13,330 @@ using System.Windows.Threading;
 namespace LarkPredictWin
 {
     /// <summary>
+    /// Reusable Washi Bauhaus card for optional lark-cli auto-detection, installation guidance,
+    /// config init / IM OAuth login, and explicit opt-in / opt-out (shared by Onboarding & Setup).
+    /// </summary>
+    public sealed class LarkCliSetupCard : Border
+    {
+        private readonly LarkCliClient _cli;
+        private readonly AppConfig _cfg;
+        private readonly bool _isOnboarding;
+        private readonly Action<LarkCliEnvStatus> _onStatusUpdated;
+
+        private TextBlock _statusText;
+        private TextBlock _hintText;
+        private CheckBox _connectCheck;
+        private WrapPanel _actionsPanel;
+        private TextBlock _authProgressText;
+        private LarkCliEnvStatus _lastStatus;
+        private bool _isBusy;
+        private bool _userToggledCheck;
+        private CancellationTokenSource _loginCts;
+
+        public bool ConnectChecked
+        {
+            get { return _connectCheck != null && _connectCheck.IsEnabled && _connectCheck.IsChecked == true; }
+        }
+
+        public string DetectedBinaryPath
+        {
+            get { return _lastStatus != null ? (_lastStatus.BinaryPath ?? "") : ""; }
+        }
+
+        public string DetectedUserName
+        {
+            get { return _lastStatus != null ? (_lastStatus.UserName ?? "") : ""; }
+        }
+
+        public LarkCliSetupCard(LarkCliClient cli, AppConfig cfg, bool isOnboarding, Action<LarkCliEnvStatus> onStatusUpdated = null)
+        {
+            _cli = cli ?? new LarkCliClient();
+            _cfg = cfg ?? new AppConfig();
+            _isOnboarding = isOnboarding;
+            _onStatusUpdated = onStatusUpdated;
+
+            Background = WashiTheme.SurfacePaperPure;
+            BorderBrush = WashiTheme.BorderHairline;
+            BorderThickness = new Thickness(1);
+            CornerRadius = new CornerRadius(8);
+            Padding = new Thickness(13, 10, 13, 10);
+            Margin = new Thickness(0, 0, 0, 10);
+
+            BuildContent();
+            Unloaded += (s, e) => CancelLogin();
+        }
+
+        private void BuildContent()
+        {
+            var root = new StackPanel();
+
+            var hdr = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            var title = new TextBlock
+            {
+                Text = "飞书增强连接（lark-cli · 可选）",
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = WashiTheme.InkPrimary,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(title, Dock.Left);
+            hdr.Children.Add(title);
+
+            var recheckBtn = WashiTheme.CreateGhostButton("重新检测", (s, e) => RefreshStatusAsync(), new Thickness(8, 2, 8, 2));
+            recheckBtn.FontSize = 11;
+            recheckBtn.HorizontalAlignment = HorizontalAlignment.Right;
+            hdr.Children.Add(recheckBtn);
+            root.Children.Add(hdr);
+
+            _statusText = new TextBlock
+            {
+                Text = "○ 正在检测本机 lark-cli 安装与登录状态…",
+                FontSize = 11.5,
+                Foreground = WashiTheme.InkMuted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 5)
+            };
+            root.Children.Add(_statusText);
+
+            _connectCheck = new CheckBox
+            {
+                IsChecked = _cfg.LarkCliEnabled,
+                IsEnabled = false,
+                Content = new TextBlock
+                {
+                    Text = "连接 lark-cli（补全聊天历史提升准确度，并解锁一键表情水滴）",
+                    FontSize = 12,
+                    Foreground = WashiTheme.InkPrimary,
+                    TextWrapping = TextWrapping.Wrap
+                },
+                Margin = new Thickness(0, 2, 0, 5),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Visibility = Visibility.Collapsed
+            };
+            _connectCheck.Click += (s, e) => { _userToggledCheck = true; };
+            root.Children.Add(_connectCheck);
+
+            _hintText = new TextBlock
+            {
+                Text = "不安装或不连接也可正常使用文字回复预测（仅不提供表情水滴）。",
+                FontSize = 11,
+                Foreground = WashiTheme.InkMuted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 4)
+            };
+            root.Children.Add(_hintText);
+
+            _actionsPanel = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
+            root.Children.Add(_actionsPanel);
+
+            _authProgressText = new TextBlock
+            {
+                FontSize = 11,
+                Foreground = WashiTheme.InkSecondary,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 5, 0, 0),
+                Visibility = Visibility.Collapsed
+            };
+            root.Children.Add(_authProgressText);
+
+            Child = root;
+        }
+
+        public void CancelLogin()
+        {
+            if (_loginCts != null)
+            {
+                try { _loginCts.Cancel(); } catch { }
+                _loginCts = null;
+            }
+        }
+
+        public async void RefreshStatusAsync()
+        {
+            if (_isBusy) return;
+            _isBusy = true;
+            _statusText.Text = "○ 正在检测本机 lark-cli…";
+            _statusText.Foreground = WashiTheme.InkMuted;
+            try
+            {
+                var st = await _cli.DetectEnvironmentAsync(_cfg.LarkCliPath);
+                _lastStatus = st;
+                RenderStatus(st);
+                if (_onStatusUpdated != null) _onStatusUpdated(st);
+            }
+            catch (Exception ex)
+            {
+                _statusText.Text = "○ 检测失败：" + ex.Message;
+                _statusText.Foreground = WashiTheme.InkMuted;
+            }
+            finally
+            {
+                _isBusy = false;
+            }
+        }
+
+        private void RenderStatus(LarkCliEnvStatus st)
+        {
+            _actionsPanel.Children.Clear();
+            if (st == null) return;
+
+            if (st.IsReadyForUserIm)
+            {
+                string who = !string.IsNullOrEmpty(st.UserName) ? ("（" + st.UserName + "）") : "";
+                _statusText.Text = "● 已检测到 lark-cli 且已登录飞书" + who;
+                _statusText.Foreground = WashiTheme.Success;
+
+                _connectCheck.Visibility = Visibility.Visible;
+                _connectCheck.IsEnabled = true;
+                if (!_userToggledCheck)
+                {
+                    _connectCheck.IsChecked = _isOnboarding ? true : _cfg.LarkCliEnabled;
+                }
+                _hintText.Text = "开启后可读取完整上下文提升回复准确度并解锁一键表情水滴；取消勾选则仅纯读屏、不显示表情水滴。";
+                return;
+            }
+
+            if (st.Installed)
+            {
+                _statusText.Text = "◐ 已检测到 lark-cli，但尚未完成配置/登录 · " + (st.DetailMessage ?? "");
+                _statusText.Foreground = WashiTheme.Warning;
+                _connectCheck.Visibility = Visibility.Collapsed;
+                _connectCheck.IsEnabled = false;
+                _connectCheck.IsChecked = false;
+                _hintText.Text = "按下方按钮完成飞书配置与 IM 授权即可解锁准确度增强 + 表情水滴；暂不配置可直接跳过（不显示表情水滴）。";
+
+                if (!st.ConfigInitialized)
+                {
+                    var initBtn = WashiTheme.CreatePaperButton("① 初始化配置 (config init)", (s, e) =>
+                    {
+                        try { LarkCliClient.LaunchConfigInitInTerminal(st.BinaryPath); }
+                        catch (Exception ex) { MessageBox.Show("启动终端失败：" + ex.Message, "提示"); }
+                    }, new Thickness(10, 4, 10, 4));
+                    initBtn.FontSize = 11;
+                    initBtn.Margin = new Thickness(0, 0, 8, 4);
+                    _actionsPanel.Children.Add(initBtn);
+                }
+
+                var loginBtn = WashiTheme.CreatePaperButton(
+                    st.ConfigInitialized ? "登录飞书授权 (IM)" : "② 登录飞书授权 (IM)",
+                    (s, e) => StartGuidedLoginAsync(st.BinaryPath),
+                    new Thickness(10, 4, 10, 4));
+                loginBtn.FontSize = 11;
+                loginBtn.Margin = new Thickness(0, 0, 8, 4);
+                _actionsPanel.Children.Add(loginBtn);
+
+                var termLoginBtn = WashiTheme.CreateGhostButton("终端手动登录", (s, e) =>
+                {
+                    try { LarkCliClient.LaunchInteractiveLoginInTerminal(st.BinaryPath); }
+                    catch (Exception ex) { MessageBox.Show("启动终端失败：" + ex.Message, "提示"); }
+                }, new Thickness(8, 4, 8, 4));
+                termLoginBtn.FontSize = 11;
+                termLoginBtn.Margin = new Thickness(0, 0, 0, 4);
+                _actionsPanel.Children.Add(termLoginBtn);
+                return;
+            }
+
+            // Not installed
+            _statusText.Text = "○ 未检测到 lark-cli";
+            _statusText.Foreground = WashiTheme.InkMuted;
+            _connectCheck.Visibility = Visibility.Collapsed;
+            _connectCheck.IsEnabled = false;
+            _connectCheck.IsChecked = false;
+            _hintText.Text = "安装并连接 lark-cli 可提升聊天上下文准确度并解锁一键表情水滴；不安装可直接跳过，照常使用纯读屏文字预测。";
+
+            if (st.NpmAvailable)
+            {
+                var installBtn = WashiTheme.CreatePaperButton("一键安装 lark-cli", (s, e) =>
+                {
+                    try
+                    {
+                        LarkCliClient.LaunchInstallInTerminal(st.NpmPath);
+                        _authProgressText.Visibility = Visibility.Visible;
+                        _authProgressText.Text = "已在终端启动 npm install -g @larksuite/cli；安装完成后点击右上角「重新检测」，按提示完成 config init 与飞书授权即可。";
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show("启动安装终端失败：" + ex.Message, "提示");
+                    }
+                }, new Thickness(10, 4, 10, 4));
+                installBtn.FontSize = 11;
+                installBtn.Margin = new Thickness(0, 0, 8, 4);
+                _actionsPanel.Children.Add(installBtn);
+            }
+            else
+            {
+                var nodeBtn = WashiTheme.CreatePaperButton("下载 Node.js (含 npm)", (s, e) =>
+                {
+                    try { Process.Start(new ProcessStartInfo("https://nodejs.org/") { UseShellExecute = true }); }
+                    catch { }
+                }, new Thickness(10, 4, 10, 4));
+                nodeBtn.FontSize = 11;
+                nodeBtn.Margin = new Thickness(0, 0, 8, 4);
+                _actionsPanel.Children.Add(nodeBtn);
+            }
+
+            var copyCmdBtn = WashiTheme.CreateGhostButton("复制安装与配置命令", (s, e) =>
+            {
+                try
+                {
+                    Clipboard.SetText("npm install -g @larksuite/cli && lark-cli config init --new && lark-cli auth login --domain im");
+                    _authProgressText.Visibility = Visibility.Visible;
+                    _authProgressText.Text = "已复制命令到剪贴板：在终端运行完成后，点击右上角「重新检测」。";
+                }
+                catch { }
+            }, new Thickness(8, 4, 8, 4));
+            copyCmdBtn.FontSize = 11;
+            copyCmdBtn.Margin = new Thickness(0, 0, 0, 4);
+            _actionsPanel.Children.Add(copyCmdBtn);
+        }
+
+        private async void StartGuidedLoginAsync(string binaryPath)
+        {
+            CancelLogin();
+            _loginCts = new CancellationTokenSource();
+            var ct = _loginCts.Token;
+
+            _authProgressText.Visibility = Visibility.Visible;
+            _authProgressText.Foreground = WashiTheme.InkSecondary;
+            _authProgressText.Text = "正在向飞书申请 IM 授权链接…";
+
+            var started = await _cli.StartDeviceLoginAsync(binaryPath, ct);
+            if (ct.IsCancellationRequested) return;
+
+            if (!started.Ok || string.IsNullOrEmpty(started.VerificationUrl))
+            {
+                _authProgressText.Text = started.Message + "（已为你改用终端引导登录）";
+                try { LarkCliClient.LaunchInteractiveLoginInTerminal(binaryPath); } catch { }
+                return;
+            }
+
+            try
+            {
+                Process.Start(new ProcessStartInfo(started.VerificationUrl) { UseShellExecute = true });
+            }
+            catch { }
+
+            _authProgressText.Text = "已在浏览器打开飞书授权页，请点「同意授权」，完成后此处会自动刷新…";
+            bool ok = await _cli.CompleteDeviceLoginAsync(binaryPath, started.DeviceCode, ct);
+            if (ct.IsCancellationRequested) return;
+
+            if (ok)
+            {
+                _authProgressText.Foreground = WashiTheme.Success;
+                _authProgressText.Text = "● 飞书授权成功！正在刷新状态…";
+                _userToggledCheck = false;
+                _cfg.LarkCliEnabled = true;
+                RefreshStatusAsync();
+            }
+            else
+            {
+                _authProgressText.Foreground = WashiTheme.Warning;
+                _authProgressText.Text = "授权尚未完成或已超时，可重试或点击「终端手动登录」。";
+            }
+        }
+    }
+
+    /// <summary>
     /// Washi Bauhaus (和纸墨迹) 3-step in-app Landing Onboarding Window.
     /// Replaces external HTML manuals: Welcome -> Verify Model Key -> Live Feishu Activation -> Immediately Ready.
     /// </summary>
@@ -19,6 +344,7 @@ namespace LarkPredictWin
     {
         private readonly AppConfig _cfg;
         private readonly LlmClient _llm;
+        private readonly LarkCliClient _larkCli;
         private readonly Func<string> _probeLiveFeishuChatName;
         private readonly Action<AppConfig, bool> _onCompleted;
 
@@ -55,6 +381,7 @@ namespace LarkPredictWin
         private RadioButton _radWhitelist;
         private TextBlock _radWhitelistText;
         private RadioButton _radAllChats;
+        private LarkCliSetupCard _larkCliCard;
         private TextBox _selfNameBox;
         private TextBox _roleBox;
         private CheckBox _autoStartCheck;
@@ -62,17 +389,19 @@ namespace LarkPredictWin
         public OnboardingWindow(
             AppConfig cfg,
             LlmClient llm,
+            LarkCliClient larkCli,
             Func<string> probeLiveFeishuChatName,
             Action<AppConfig, bool> onCompleted)
         {
             _cfg = cfg ?? new AppConfig();
             _llm = llm ?? new LlmClient();
+            _larkCli = larkCli ?? new LarkCliClient();
             _probeLiveFeishuChatName = probeLiveFeishuChatName;
             _onCompleted = onCompleted;
 
             Title = "LarkPredict";
-            Width = 590;
-            Height = 468;
+            Width = 600;
+            Height = 560;
             ResizeMode = ResizeMode.NoResize;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             Background = WashiTheme.SurfaceWashi;
@@ -413,6 +742,7 @@ namespace LarkPredictWin
             g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
+            var scroll3 = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
             var main = new StackPanel();
 
             var hdrDock = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
@@ -483,6 +813,16 @@ namespace LarkPredictWin
             scopeBox.Child = scopeStack;
             main.Children.Add(scopeBox);
 
+            // Optional lark-cli auto-detect & guided setup card
+            _larkCliCard = new LarkCliSetupCard(_larkCli, _cfg, true, st =>
+            {
+                if (st != null && !string.IsNullOrEmpty(st.UserName) && string.IsNullOrWhiteSpace(_selfNameBox.Text))
+                {
+                    _selfNameBox.Text = st.UserName;
+                }
+            });
+            main.Children.Add(_larkCliCard);
+
             // Optional 2-column compact identity fields
             var optGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
             optGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -552,8 +892,9 @@ namespace LarkPredictWin
             shortcutStrip.Child = scDock;
             main.Children.Add(shortcutStrip);
 
-            Grid.SetRow(main, 0);
-            g.Children.Add(main);
+            scroll3.Content = main;
+            Grid.SetRow(scroll3, 0);
+            g.Children.Add(scroll3);
 
             // Footer
             var footerWrap = new StackPanel();
@@ -638,6 +979,7 @@ namespace LarkPredictWin
             else if (n == 3)
             {
                 StartFeishuPoll();
+                if (_larkCliCard != null) _larkCliCard.RefreshStatusAsync();
             }
             else
             {
@@ -753,8 +1095,8 @@ namespace LarkPredictWin
             bool show = _customBox.Visibility != Visibility.Visible;
             _customBox.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             _customToggleBtn.Content = show ? "▾ 收起模型与接口地址" : "▸ 切换模型或自定义接口地址 / 代理";
-            if (show && Height < 540) Height = 548;
-            else if (!show && Height > 480) Height = 468;
+            if (show && Height < 590) Height = 596;
+            else if (!show && Height > 570) Height = 560;
         }
 
         private void StartMockDemoClicked(object sender, RoutedEventArgs e)
@@ -862,6 +1204,12 @@ namespace LarkPredictWin
 
             _cfg.UserDisplayName = (_selfNameBox.Text ?? "").Trim();
             _cfg.UserRoleContext = (_roleBox.Text ?? "").Trim();
+            if (_larkCliCard != null)
+            {
+                _cfg.LarkCliEnabled = _larkCliCard.ConnectChecked;
+                if (!string.IsNullOrEmpty(_larkCliCard.DetectedBinaryPath))
+                    _cfg.LarkCliPath = _larkCliCard.DetectedBinaryPath;
+            }
             _cfg.Enabled = true;
             _cfg.OnboardingCompleted = true;
 

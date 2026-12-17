@@ -1098,14 +1098,94 @@ final class StrategyEvolutionTests: XCTestCase {
         )
         XCTAssertEqual(parsedContextWins.selectedReactions.map(\.emojiType), ["THINKING", "HUSKY"])
 
-        // PromptBuilder reflects always-on Top-2 and chatType pool split
-        let groupPrompt = PromptBuilder.buildReplySystemInstruction(owner: .init(), styleSamples: [], policy: alwaysPolicy, chatType: "group")
-        let p2pPrompt = PromptBuilder.buildReplySystemInstruction(owner: .init(), styleSamples: [], policy: alwaysPolicy, chatType: "p2p")
+        // Decoupled PromptBuilder: text reply prompt omits reaction instructions; reaction prompt reflects pool split & always-on Top-2
+        let textOnlyPrompt = PromptBuilder.buildReplySystemInstruction(owner: .init(), styleSamples: [], policy: alwaysPolicy, chatType: "group")
+        XCTAssertFalse(textOnlyPrompt.contains("工作群安全精选池"))
+        XCTAssertFalse(textOnlyPrompt.contains("必须返回恰好 2 个"))
+
+        let groupPrompt = PromptBuilder.buildReactionSystemInstruction(owner: .init(), policy: alwaysPolicy, chatType: "group")
+        let p2pPrompt = PromptBuilder.buildReactionSystemInstruction(owner: .init(), policy: alwaysPolicy, chatType: "p2p")
         XCTAssertTrue(groupPrompt.contains("必须返回恰好 2 个"))
         XCTAssertTrue(groupPrompt.contains("工作群安全精选池"))
         XCTAssertFalse(groupPrompt.contains("ClownFace"))
         XCTAssertTrue(p2pPrompt.contains("私聊全量精选池"))
         XCTAssertTrue(p2pPrompt.contains("HUSKY"))
+    }
+
+    func testDecoupledDualTrackOverlayStateAndIndependentReactionRequests() throws {
+        let pills = [ReplySuggestion(id: "s1", label: "收到", text: "好的马上看")]
+        let rx = [ReactionSuggestion(emojiType: "OK", label: "收到"), ReactionSuggestion(emojiType: "THUMBSUP", label: "赞")]
+
+        // 1. Both loading -> .loading
+        var state = DualTrackOverlayState(text: .loading, reaction: .loading)
+        XCTAssertEqual(state.toOverlayDisplayState(), .loading)
+
+        // 2. Reactions arrive first while text is loading -> immediately show droplets + text loading
+        state.reaction = .ready(rx)
+        XCTAssertEqual(state.toOverlayDisplayState(), .loadingWithReactions(rx))
+
+        // 3. Text arrives first while reactions are still loading -> immediately show text + non-shifting reaction loading slot
+        var textFirst = DualTrackOverlayState(text: .loading, reaction: .loading)
+        textFirst.text = .ready(pills, usedVisual: false)
+        XCTAssertEqual(textFirst.toOverlayDisplayState(), .suggestions(pills, reactions: [], usedVisual: false, reactionsLoading: true))
+
+        // 4. Late reactions land cleanly in-place
+        textFirst.reaction = .ready(rx)
+        XCTAssertEqual(textFirst.toOverlayDisplayState(), .suggestions(pills, reactions: rx, usedVisual: false, reactionsLoading: false))
+
+        // 5. Reaction failure does not hide text
+        var rxFail = DualTrackOverlayState(text: .ready(pills, usedVisual: true), reaction: .failed)
+        XCTAssertEqual(rxFail.toOverlayDisplayState(), .suggestions(pills, reactions: [], usedVisual: true, reactionsLoading: false))
+
+        // 6. Text failure does not hide ready reactions
+        let textFail = DualTrackOverlayState(text: .failed, reaction: .ready(rx))
+        XCTAssertEqual(textFail.toOverlayDisplayState(), .suggestions([], reactions: rx, usedVisual: false, reactionsLoading: false))
+
+        // 7. Both failed -> hidden
+        rxFail.text = .failed
+        XCTAssertEqual(rxFail.toOverlayDisplayState(), .hidden)
+
+        // 8. Decoupled Gemini & OpenRouter schemas omit reactions from reply requests and support standalone reaction requests
+        let gReplyBody = try GeminiClient.buildReplyRequestBody(model: "gemini-4-hydrogen", systemInstruction: "sys", userPrompt: "usr", jpegImageData: nil)
+        let gReplyJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: gReplyBody) as? [String: Any])
+        let gReplySchema = try XCTUnwrap((gReplyJSON["generationConfig"] as? [String: Any])?["responseSchema"] as? [String: Any])
+        let gReplyProps = try XCTUnwrap(gReplySchema["properties"] as? [String: Any])
+        XCTAssertNotNil(gReplyProps["suggestions"])
+        XCTAssertNil(gReplyProps["reactions"])
+
+        let gRxBody = try GeminiClient.buildReactionRequestBody(model: "gemini-3.5-flash-lite", systemInstruction: "sys", userPrompt: "usr")
+        let gRxJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: gRxBody) as? [String: Any])
+        let gRxSchema = try XCTUnwrap((gRxJSON["generationConfig"] as? [String: Any])?["responseSchema"] as? [String: Any])
+        let gRxProps = try XCTUnwrap(gRxSchema["properties"] as? [String: Any])
+        XCTAssertNotNil(gRxProps["reactions"])
+        XCTAssertNil(gRxProps["suggestions"])
+
+        let fakeGeminiRxResp = """
+        {"candidates":[{"content":{"parts":[{"text":"{\\"reactions\\":[{\\"emojiType\\":\\"OK\\",\\"label\\":\\"收到\\"},{\\"emojiType\\":\\"SaluteFace\\",\\"label\\":\\"致敬\\"}]}"}]}}]}
+        """
+        let parsedGRx = try GeminiClient.parseReactionsEnvelope(from: Data(fakeGeminiRxResp.utf8))
+        XCTAssertEqual(parsedGRx.reactions.map(\.emojiType), ["OK", "SALUTE"])
+
+        let orReplyBody = try OpenRouterClient.buildReplyRequestBody(model: "meta/muse-ember-1.1:free", systemInstruction: "sys", userPrompt: "usr", jpegImageData: nil)
+        let orReplyJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: orReplyBody) as? [String: Any])
+        let orReplySchema = try XCTUnwrap(((orReplyJSON["response_format"] as? [String: Any])?["json_schema"] as? [String: Any])?["schema"] as? [String: Any])
+        let orReplyProps = try XCTUnwrap(orReplySchema["properties"] as? [String: Any])
+        XCTAssertNotNil(orReplyProps["suggestions"])
+        XCTAssertNil(orReplyProps["reactions"])
+
+        let fakeOrRxResp = """
+        {"choices":[{"message":{"role":"assistant","content":"{\\"reactions\\":[{\\"emojiType\\":\\"THINKING\\",\\"label\\":\\"思考\\"}]}"}}]}
+        """
+        let parsedOrRx = try OpenRouterClient.parseChatCompletionsReactionsEnvelope(from: Data(fakeOrRxResp.utf8))
+        XCTAssertEqual(parsedOrRx.reactions.map(\.emojiType), ["THINKING"])
+
+        // 9. Cache late reaction update preserves text suggestions
+        let cache = PredictionCache()
+        let ck = PredictionCache.CacheKey(chatId: "oc_1", lastMessageId: "om_1", model: "gemini-4-hydrogen")
+        cache.set(ck, suggestions: pills, reactions: [], usedVisualContext: false)
+        cache.updateReactions(ck, reactions: rx)
+        XCTAssertEqual(cache.get(ck)?.suggestions.count, 1)
+        XCTAssertEqual(cache.get(ck)?.reactions.map(\.emojiType), ["OK", "THUMBSUP"])
     }
 
     func testTelemetryReactionClickWithFollowUpTextAndReshowProtection() throws {

@@ -257,11 +257,15 @@ private struct OverlayBarView: View {
                 loadingBody
                 actionCluster(showRefresh: false)
 
-            case .suggestions(let items, let reactions, let usedVisual):
+            case .suggestions(let items, let reactions, let usedVisual, let reactionsLoading):
                 if !reactions.isEmpty {
                     reactionDropletCluster(reactions: Array(reactions.prefix(3)))
+                } else if reactionsLoading {
+                    reactionLoadingPlaceholder
                 }
-                suggestionsBody(items: Array(items.prefix(3)), usedVisual: usedVisual)
+                if !items.isEmpty {
+                    suggestionsBody(items: Array(items.prefix(3)), usedVisual: usedVisual)
+                }
                 actionCluster(showRefresh: true)
 
             case .continuation(let suffix):
@@ -306,6 +310,22 @@ private struct OverlayBarView: View {
         .padding(.horizontal, 4)
         .padding(.vertical, 1)
         .liquidGlassSurface(in: Capsule(), interactive: true)
+    }
+
+    /// Fixed-width placeholder while the decoupled reaction track is still running after text arrived first,
+    /// preventing text pills from shifting horizontally when reaction droplets land.
+    private var reactionLoadingPlaceholder: some View {
+        HStack(spacing: 6) {
+            WashiThinkingDots()
+            Text("表情")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(LiquidGlassTokens.inkMuted(for: colorScheme))
+                .lineLimit(1)
+        }
+        .frame(width: 96)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2.5)
+        .liquidGlassSurface(in: Capsule(), interactive: false)
     }
 
     @ViewBuilder

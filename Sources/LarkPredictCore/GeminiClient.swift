@@ -69,7 +69,8 @@ public final class GeminiClient: @unchecked Sendable {
         model: String,
         systemInstruction: String,
         userPrompt: String,
-        jpegImageData: Data?
+        jpegImageData: Data?,
+        includeReactions: Bool = false
     ) throws -> Data {
         var userParts: [[String: Any]] = [["text": userPrompt]]
         if let jpegImageData, !jpegImageData.isEmpty {
@@ -79,6 +80,38 @@ public final class GeminiClient: @unchecked Sendable {
                     "data": jpegImageData.base64EncodedString(),
                 ],
             ])
+        }
+
+        var schemaProperties: [String: Any] = [
+            "suggestions": [
+                "type": "ARRAY",
+                "items": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "label": ["type": "STRING"],
+                        "text": ["type": "STRING"],
+                    ],
+                    "required": ["label", "text"],
+                ],
+            ],
+        ]
+        var schemaRequired: [String] = ["suggestions"]
+        if includeReactions {
+            schemaProperties["reactions"] = [
+                "type": "ARRAY",
+                "items": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "emojiType": [
+                            "type": "STRING",
+                            "enum": FeishuReactionCatalog.allowedEmojiTypes,
+                        ],
+                        "label": ["type": "STRING"],
+                    ],
+                    "required": ["emojiType", "label"],
+                ],
+            ]
+            schemaRequired.append("reactions")
         }
 
         let payload: [String: Any] = [
@@ -99,18 +132,41 @@ public final class GeminiClient: @unchecked Sendable {
                 "responseMimeType": "application/json",
                 "responseSchema": [
                     "type": "OBJECT",
+                    "properties": schemaProperties,
+                    "required": schemaRequired,
+                ],
+            ],
+        ]
+        return try JSONSerialization.data(withJSONObject: payload, options: [])
+    }
+
+    public static func buildReactionRequestBody(
+        model: String,
+        systemInstruction: String,
+        userPrompt: String,
+        allowedEmojiTypes: [String] = FeishuReactionCatalog.allowedEmojiTypes
+    ) throws -> Data {
+        let emojiEnum = allowedEmojiTypes.isEmpty ? FeishuReactionCatalog.allowedEmojiTypes : allowedEmojiTypes
+        let payload: [String: Any] = [
+            "systemInstruction": [
+                "parts": [["text": systemInstruction]],
+            ],
+            "contents": [
+                [
+                    "role": "user",
+                    "parts": [["text": userPrompt]],
+                ],
+            ],
+            "generationConfig": [
+                "temperature": 0.2,
+                "maxOutputTokens": 256,
+                "thinkingConfig": [
+                    "thinkingLevel": thinkingLevel(for: model),
+                ],
+                "responseMimeType": "application/json",
+                "responseSchema": [
+                    "type": "OBJECT",
                     "properties": [
-                        "suggestions": [
-                            "type": "ARRAY",
-                            "items": [
-                                "type": "OBJECT",
-                                "properties": [
-                                    "label": ["type": "STRING"],
-                                    "text": ["type": "STRING"],
-                                ],
-                                "required": ["label", "text"],
-                            ],
-                        ],
                         "reactions": [
                             "type": "ARRAY",
                             "items": [
@@ -118,7 +174,7 @@ public final class GeminiClient: @unchecked Sendable {
                                 "properties": [
                                     "emojiType": [
                                         "type": "STRING",
-                                        "enum": FeishuReactionCatalog.allowedEmojiTypes,
+                                        "enum": emojiEnum,
                                     ],
                                     "label": ["type": "STRING"],
                                 ],
@@ -126,7 +182,7 @@ public final class GeminiClient: @unchecked Sendable {
                             ],
                         ],
                     ],
-                    "required": ["suggestions", "reactions"],
+                    "required": ["reactions"],
                 ],
             ],
         ]
@@ -201,6 +257,43 @@ public final class GeminiClient: @unchecked Sendable {
         )
         AppLog.info("Gemini reply model=\(metrics.model) level=\(metrics.thinkingLevel) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms reactions=\(parsed.reactions.count) visual=\(metrics.usedVisualContext) tokens(p=\(metrics.promptTokens),t=\(metrics.thoughtsTokens),c=\(metrics.candidateTokens))")
         return (parsed.suggestions, parsed.reactions, metrics)
+    }
+
+    public func predictReactions(
+        apiKey: String,
+        model: String,
+        systemInstruction: String,
+        userPrompt: String,
+        allowedEmojiTypes: [String] = FeishuReactionCatalog.allowedEmojiTypes
+    ) async throws -> (reactions: [ReactionSuggestion], metrics: PredictionMetrics) {
+        guard let url = Self.endpointURL(for: model) else {
+            throw GeminiClientError.invalidEndpoint
+        }
+        let bodyData = try Self.buildReactionRequestBody(
+            model: model,
+            systemInstruction: systemInstruction,
+            userPrompt: userPrompt,
+            allowedEmojiTypes: allowedEmojiTypes
+        )
+
+        let started = ContinuousClock.now
+        let (data, statusCode) = try await post(url: url, apiKey: apiKey, bodyData: bodyData)
+        let elapsedMs = Int(started.duration(to: .now).components.seconds * 1000)
+            + Int(started.duration(to: .now).components.attoseconds / 1_000_000_000_000_000)
+
+        let parsed = try Self.parseReactionsEnvelope(from: data)
+        let metrics = PredictionMetrics(
+            model: model,
+            thinkingLevel: Self.thinkingLevel(for: model),
+            elapsedMs: elapsedMs,
+            httpStatus: statusCode,
+            promptTokens: parsed.promptTokens,
+            thoughtsTokens: parsed.thoughtsTokens,
+            candidateTokens: parsed.candidateTokens,
+            usedVisualContext: false
+        )
+        AppLog.info("Gemini reactions model=\(metrics.model) level=\(metrics.thinkingLevel) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms count=\(parsed.reactions.count)")
+        return (parsed.reactions, metrics)
     }
 
     public func predictContinuation(
@@ -927,6 +1020,36 @@ public final class GeminiClient: @unchecked Sendable {
         }
         let suggestions: [Item]
         let reactions: [ReactionItem]?
+    }
+
+    private struct RawReactionsOnlyJSON: Decodable {
+        let reactions: [RawSuggestionsJSON.ReactionItem]?
+    }
+
+    public static func parseReactionsEnvelope(from data: Data) throws -> (
+        reactions: [ReactionSuggestion],
+        promptTokens: Int,
+        thoughtsTokens: Int,
+        candidateTokens: Int
+    ) {
+        let (text, promptTokens, thoughtsTokens, candidateTokens) = try extractFirstTextPart(from: data)
+        let cleanedText = stripMarkdownCodeFences(text)
+        guard let innerData = cleanedText.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(RawReactionsOnlyJSON.self, from: innerData) else {
+            throw GeminiClientError.malformedJSON
+        }
+
+        var seenEmojis = Set<String>()
+        var reactions: [ReactionSuggestion] = []
+        for item in decoded.reactions ?? [] {
+            guard let canonical = FeishuReactionCatalog.normalize(item.emojiType),
+                  seenEmojis.insert(canonical).inserted else {
+                continue
+            }
+            reactions.append(ReactionSuggestion(emojiType: canonical, label: item.label))
+            if reactions.count >= 3 { break }
+        }
+        return (reactions, promptTokens, thoughtsTokens, candidateTokens)
     }
 
     private struct RawContinuationJSON: Decodable {

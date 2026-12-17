@@ -300,15 +300,21 @@ namespace LarkPredictWin
         private const int WM_SYSKEYDOWN = 0x0104;
         private const int WM_LBUTTONUP = 0x0202;
 
-        private const int VK_ESCAPE = 0x1B;
+        private const int VK_BACK = 0x08;
+        private const int VK_TAB = 0x09;
         private const int VK_RETURN = 0x0D;
         private const int VK_SHIFT = 0x10;
         private const int VK_CONTROL = 0x11;
         private const int VK_MENU = 0x12; // Alt
+        private const int VK_ESCAPE = 0x1B;
+        private const int VK_SPACE = 0x20;
+        private const int VK_DELETE = 0x2E;
         private const int VK_1 = 0x31;
         private const int VK_2 = 0x32;
         private const int VK_3 = 0x33;
         private const int VK_P = 0x50;
+        private const int VK_PROCESSKEY = 0xE5; // Chinese/CJK IME input key
+        private const uint LLKHF_INJECTED = 0x10;
 
         private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -333,13 +339,16 @@ namespace LarkPredictWin
 
         public volatile bool IsFeishuFrontmost;
         public volatile bool IsOverlayVisible;
+        public volatile bool IsContinuationVisible;
         public volatile int SuggestionCount;
 
         public event Action<int, bool> OnAdoptIndex;
+        public event Action OnAcceptContinuation;
         public event Action OnDismiss;
         public event Action OnManualTrigger;
         public event Action OnFeishuMouseClick;
         public event Action OnFeishuEnterPressed;
+        public event Action OnFeishuTypingKey;
 
         public GlobalInputHook(Dispatcher dispatcher)
         {
@@ -369,6 +378,7 @@ namespace LarkPredictWin
                 {
                     var info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
                     int vk = (int)info.vkCode;
+                    bool isInjected = (info.flags & LLKHF_INJECTED) != 0;
                     bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                     bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
                     bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -393,6 +403,11 @@ namespace LarkPredictWin
                             _dispatcher.BeginInvoke(new Action(() => { var h = OnDismiss; if (h != null) h(); }));
                             return (IntPtr)1;
                         }
+                        if (IsContinuationVisible && !ctrl && !alt && !shift && vk == VK_TAB)
+                        {
+                            _dispatcher.BeginInvoke(new Action(() => { var h = OnAcceptContinuation; if (h != null) h(); }));
+                            return (IntPtr)1;
+                        }
                         if (alt && !ctrl && (vk == VK_1 || vk == VK_2 || vk == VK_3))
                         {
                             int idx = vk - VK_1;
@@ -403,9 +418,24 @@ namespace LarkPredictWin
                             }
                         }
                     }
+
+                    // Regular user typing keys (including CJK IME VK_PROCESSKEY) -> notify for Tab continuation timer (never intercepts!)
+                    if (!isInjected && !ctrl && !alt && IsRegularTypingVk(vk))
+                    {
+                        _dispatcher.BeginInvoke(new Action(() => { var h = OnFeishuTypingKey; if (h != null) h(); }));
+                    }
                 }
             }
             return CallNextHookEx(_kbHook, nCode, wParam, lParam);
+        }
+
+        private static bool IsRegularTypingVk(int vk)
+        {
+            if (vk == VK_PROCESSKEY || vk == VK_SPACE || vk == VK_BACK || vk == VK_DELETE) return true;
+            if (vk >= 0x30 && vk <= 0x5A) return true; // 0-9, A-Z
+            if (vk >= 0x60 && vk <= 0x6F) return true; // Numpad
+            if (vk >= 0xBA && vk <= 0xDF) return true; // OEM punctuation
+            return false;
         }
 
         private IntPtr MouseCallback(int nCode, IntPtr wParam, IntPtr lParam)

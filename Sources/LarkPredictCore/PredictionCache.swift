@@ -161,6 +161,38 @@ public final class PredictionCache: @unchecked Sendable {
         accessOrder.removeAll { $0 == key }
     }
 
+    /// Updates reactions on an existing cache entry when the decoupled reaction track finishes after text.
+    public func updateReactions(_ key: CacheKey, reactions: [ReactionSuggestion]) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let existing = entries[key] else { return }
+        entries[key] = Entry(
+            suggestions: existing.suggestions,
+            reactions: reactions,
+            usedVisualContext: existing.usedVisualContext,
+            storedAt: existing.storedAt
+        )
+    }
+
+    /// Updates reactions on an existing SWR fingerprint entry when the decoupled reaction track finishes after text.
+    public func updateFingerprintReactions(_ key: FingerprintKey, reactions: [ReactionSuggestion]) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let existing = fingerprintEntries[key] else { return }
+        fingerprintEntries[key] = FingerprintEntry(
+            suggestions: existing.suggestions,
+            reactions: reactions,
+            usedVisualContext: existing.usedVisualContext,
+            chatId: existing.chatId,
+            chatType: existing.chatType,
+            isOwnerMentioned: existing.isOwnerMentioned,
+            lastMessageId: existing.lastMessageId,
+            threadId: existing.threadId,
+            parentChatName: existing.parentChatName,
+            storedAt: existing.storedAt
+        )
+    }
+
     public func removeByFingerprint(_ key: FingerprintKey) {
         lock.lock()
         defer { lock.unlock() }

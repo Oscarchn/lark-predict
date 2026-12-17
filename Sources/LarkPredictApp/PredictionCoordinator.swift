@@ -106,8 +106,8 @@ final class PredictionCoordinator {
     private var debounceTask: Task<Void, Never>?
     private var predictionTask: Task<Void, Never>?
     private var fastReactionTask: Task<Void, Never>?
-    private var fastReactionFinishedGeneration: UInt64 = 0
-    private var latestDecisionReactionResult: (generation: UInt64, result: DecisionReactionResult)?
+    private var dualTrackState = DualTrackOverlayState()
+    private var dualTrackImpressionNotedGen: UInt64 = 0
     private var fastReactionContext: (
         chatId: String,
         chatName: String,
@@ -116,6 +116,7 @@ final class PredictionCoordinator {
         incomingText: String,
         policyVersion: Int,
         latencyMs: Int,
+        modelName: String,
         threadId: String?
     )?
     private var reactionFeedbackTask: Task<Void, Never>?
@@ -268,7 +269,7 @@ final class PredictionCoordinator {
         predictionTask?.cancel()
         fastReactionTask?.cancel()
         fastReactionTask = nil
-        latestDecisionReactionResult = nil
+        dualTrackState = DualTrackOverlayState()
         fastReactionContext = nil
         reconcileLoopTask?.cancel()
         continuationEngine.cancel()
@@ -769,7 +770,7 @@ final class PredictionCoordinator {
             predictionTask?.cancel()
             fastReactionTask?.cancel()
             fastReactionTask = nil
-            latestDecisionReactionResult = nil
+            dualTrackState = DualTrackOverlayState()
             fastReactionContext = nil
             debounceTask?.cancel()
             currentSuggestions = []
@@ -869,7 +870,7 @@ final class PredictionCoordinator {
             predictionTask = nil
             fastReactionTask?.cancel()
             fastReactionTask = nil
-            latestDecisionReactionResult = nil
+            dualTrackState = DualTrackOverlayState()
             fastReactionContext = nil
             debounceTask?.cancel()
             reactionFeedbackTask?.cancel()
@@ -938,7 +939,7 @@ final class PredictionCoordinator {
         predictionTask?.cancel()
         fastReactionTask?.cancel()
         fastReactionTask = nil
-        latestDecisionReactionResult = nil
+        dualTrackState = DualTrackOverlayState()
         fastReactionContext = nil
         currentContinuation = nil
 
@@ -1311,7 +1312,8 @@ final class PredictionCoordinator {
                 owner: owner,
                 styleSamples: self.config.styleSamples,
                 policy: effectivePolicy,
-                chatType: resolved.chatType
+                chatType: resolved.chatType,
+                includeReactions: false
             )
             let userPrompt = PromptBuilder.buildReplyUserPrompt(
                 chatName: resolved.chatName,
@@ -1322,53 +1324,126 @@ final class PredictionCoordinator {
                 isThread: resolved.isThread
             )
 
-            // Launch `gemini-decision-1` fast-path reaction engine concurrently with main text prediction (when Gemini key is available).
-            let shouldRunFastReactions = self.config.emojiReactionsEnabled
-                && self.config.decisionFastReactionsEnabled
+            // Completely decoupled dual-track concurrency:
+            // Track A (text replies) and Track B (emoji reactions) run independently without blocking or cancelling each other.
+            let canRunDecisionReaction = self.config.decisionFastReactionsEnabled && (geminiApiKey != nil)
+            let canRunGenericReaction = (geminiApiKey != nil) || (provider == .openRouter && openRouterApiKey != nil)
+            let shouldRunReactions = self.config.emojiReactionsEnabled
                 && effectivePolicy.reactionEnabled
                 && !resolved.isLastMessageFromSelf
                 && resolved.lastMessageId.hasPrefix("om_")
-                && (geminiApiKey != nil)
-            if shouldRunFastReactions, let reactionGeminiKey = geminiApiKey {
+                && (canRunDecisionReaction || canRunGenericReaction)
+
+            self.dualTrackState = DualTrackOverlayState(
+                text: swrHit != nil ? .ready(swrHit!.suggestions, usedVisual: swrHit!.usedVisualContext) : .loading,
+                reaction: shouldRunReactions
+                    ? .loading
+                    : (swrHit != nil ? .ready(self.currentReactions) : .disabled)
+            )
+            self.dualTrackImpressionNotedGen = (swrHit != nil) ? gen : 0
+
+            if shouldRunReactions {
                 let decisionModel = self.config.decisionModel
+                let fallbackReactionModel = (geminiApiKey != nil)
+                    ? (self.config.continuationModel.isEmpty ? self.config.model : self.config.continuationModel)
+                    : self.config.normalizedOpenRouterModelId
                 let incomingSnippet = Self.selectCleanIncomingSnippet(messages: resolved.messages, axFallback: snapshot.visibleMessages)
                 self.fastReactionTask?.cancel()
-                self.fastReactionFinishedGeneration = 0
                 self.fastReactionTask = Task { [weak self] in
                     guard let self else { return }
-                    defer {
-                        if self.predictionGeneration == gen {
-                            self.fastReactionFinishedGeneration = gen
-                        }
-                    }
                     do {
-                        let dec = try await self.gemini.decideReactions(
-                            apiKey: reactionGeminiKey,
-                            model: decisionModel,
-                            owner: owner,
-                            chatName: resolved.chatName,
-                            chatType: resolved.chatType,
-                            messages: resolved.messages,
-                            axVisibleFallback: snapshot.visibleMessages,
-                            policy: effectivePolicy
-                        )
+                        let rawReactions: [ReactionSuggestion]
+                        let rxElapsedMs: Int
+                        let rxModelName: String
+                        let rxSourceLabel: String
+
+                        if canRunDecisionReaction, let reactionGeminiKey = geminiApiKey {
+                            let dec = try await self.gemini.decideReactions(
+                                apiKey: reactionGeminiKey,
+                                model: decisionModel,
+                                owner: owner,
+                                chatName: resolved.chatName,
+                                chatType: resolved.chatType,
+                                messages: resolved.messages,
+                                axVisibleFallback: snapshot.visibleMessages,
+                                policy: effectivePolicy
+                            )
+                            rawReactions = dec.selectedReactions
+                            rxElapsedMs = dec.elapsedMs
+                            rxModelName = decisionModel
+                            rxSourceLabel = "decision-1"
+                        } else {
+                            let rxSys = PromptBuilder.buildReactionSystemInstruction(
+                                owner: owner,
+                                policy: effectivePolicy,
+                                chatType: resolved.chatType
+                            )
+                            let rxUsr = PromptBuilder.buildReactionUserPrompt(
+                                chatName: resolved.chatName,
+                                messages: resolved.messages,
+                                axVisibleFallback: snapshot.visibleMessages,
+                                isThread: resolved.isThread
+                            )
+                            var allowedPool = FeishuReactionCatalog.curatedSpecs(forChatType: resolved.chatType).map(\.emojiType)
+                            for existing in resolved.messages.last?.reactions ?? [] {
+                                if !existing.includesSelf,
+                                   FeishuReactionCatalog.isAutoFollowAlongAllowed(existing.emojiType),
+                                   !allowedPool.contains(existing.emojiType) {
+                                    allowedPool.append(existing.emojiType)
+                                }
+                            }
+                            if let gKey = geminiApiKey {
+                                let res = try await self.gemini.predictReactions(
+                                    apiKey: gKey,
+                                    model: fallbackReactionModel,
+                                    systemInstruction: rxSys,
+                                    userPrompt: rxUsr,
+                                    allowedEmojiTypes: allowedPool
+                                )
+                                rawReactions = res.reactions
+                                rxElapsedMs = res.metrics.elapsedMs
+                                rxModelName = fallbackReactionModel
+                                rxSourceLabel = "gemini-reaction"
+                            } else {
+                                let res = try await self.openRouter.predictReactions(
+                                    apiKey: openRouterApiKey ?? "",
+                                    baseURL: self.config.openRouterBaseURL,
+                                    model: fallbackReactionModel,
+                                    systemInstruction: rxSys,
+                                    userPrompt: rxUsr,
+                                    allowedEmojiTypes: allowedPool
+                                )
+                                rawReactions = res.reactions
+                                rxElapsedMs = res.metrics.elapsedMs
+                                rxModelName = fallbackReactionModel
+                                rxSourceLabel = "openrouter-reaction"
+                            }
+                        }
+
                         guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else {
                             return
                         }
-                        self.latestDecisionReactionResult = (generation: gen, result: dec)
-                        let fastFiltered = self.filterReactions(
-                            dec.selectedReactions,
+                        self.fastReactionTask = nil
+                        let filtered = self.filterReactions(
+                            rawReactions,
                             resolved: resolved,
                             effectivePolicy: effectivePolicy
                         )
-                        // Surface fast reaction droplets while main model is still generating text pills.
-                        if !fastFiltered.isEmpty,
-                           swrHit == nil,
-                           self.predictionTask != nil,
-                           self.overlay.displayState == .loading {
-                            self.noteShown(key, chatId: resolved.chatId, chatType: resolved.chatType, policy: effectivePolicy, manual: manual)
-                            self.currentReactions = fastFiltered
-                            self.currentReactionTargetMessageId = resolved.lastMessageId
+                        self.currentReactions = filtered
+                        self.currentReactionTargetMessageId = resolved.lastMessageId
+                        self.dualTrackState.reaction = .ready(filtered)
+                        self.cache.updateReactions(cacheKey, reactions: rawReactions)
+                        if !resolved.isLastMessageFromSelf {
+                            self.cache.updateFingerprintReactions(fpKey, reactions: rawReactions)
+                        }
+
+                        if let existingEventId = self.activeShownEventId {
+                            self.telemetryStore.updateShownReactions(eventId: existingEventId, shownReactions: filtered.map(\.emojiType))
+                        } else if !filtered.isEmpty {
+                            if self.dualTrackImpressionNotedGen != gen {
+                                self.dualTrackImpressionNotedGen = gen
+                                self.noteShown(key, chatId: resolved.chatId, chatType: resolved.chatType, policy: effectivePolicy, manual: manual)
+                            }
                             self.fastReactionContext = (
                                 chatId: resolved.chatId,
                                 chatName: resolved.chatName,
@@ -1376,22 +1451,22 @@ final class PredictionCoordinator {
                                 lastMessageId: resolved.lastMessageId,
                                 incomingText: incomingSnippet,
                                 policyVersion: effectivePolicy.policyVersion,
-                                latencyMs: dec.elapsedMs,
+                                latencyMs: rxElapsedMs,
+                                modelName: rxModelName,
                                 threadId: resolved.threadId
                             )
-                            self.overlay.show(
-                                .loadingWithReactions(fastFiltered),
-                                windowFrameCG: self.axMonitor.latestWindowFrameCG.width > 50 ? self.axMonitor.latestWindowFrameCG : snapshot.windowFrameCG,
-                                inputBoxFrameCG: self.axMonitor.latestInputFrameCG ?? snapshot.inputBoxFrameCG
-                            )
-                            AppLog.info("Overlay show state=loadingWithReactions source=decision-1 count=\(fastFiltered.count) elapsedMs=\(dec.elapsedMs)")
-                            self.syncHotkeyState()
-                            self.onStateChanged?()
                         }
+
+                        self.renderDualTrackOverlay(fallbackSnapshot: snapshot)
+                        AppLog.info("Reaction track ready source=\(rxSourceLabel) count=\(filtered.count) elapsedMs=\(rxElapsedMs) textState=\(self.dualTrackState.text == .loading ? "loading" : "settled")")
                     } catch where CancellationCheck.isCancelled(error) {
                         return
                     } catch {
-                        AppLog.error("Fast reaction decision failed (falling back to main model): \(error.localizedDescription)")
+                        guard gen == self.predictionGeneration else { return }
+                        self.fastReactionTask = nil
+                        self.dualTrackState.reaction = .failed
+                        AppLog.error("Reaction track failed (text track unaffected): \(error.localizedDescription)")
+                        self.renderDualTrackOverlay(fallbackSnapshot: snapshot)
                     }
                 }
             }
@@ -1420,62 +1495,26 @@ final class PredictionCoordinator {
                 }
                 guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
 
-                // Give `gemini-decision-1` a short grace window when main model finishes first so the
-                // calibrated 42-emoji ranker wins cleanly without post-render button swapping.
-                if self.latestDecisionReactionResult?.generation != gen,
-                   self.fastReactionFinishedGeneration != gen,
-                   let pendingFast = self.fastReactionTask,
-                   !pendingFast.isCancelled {
-                    let deadline = ContinuousClock.now + .milliseconds(650)
-                    while self.latestDecisionReactionResult?.generation != gen,
-                          self.fastReactionFinishedGeneration != gen,
-                          !pendingFast.isCancelled,
-                          ContinuousClock.now < deadline,
-                          gen == self.predictionGeneration,
-                          !Task.isCancelled,
-                          self.axMonitor.isLarkFrontmost {
-                        try? await Task.sleep(nanoseconds: 35_000_000)
-                    }
-                }
-                guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
-
+                // Zero waiting & zero cancelling of the independent reaction track!
                 self.predictionTask = nil
-                self.fastReactionTask?.cancel()
-                self.fastReactionTask = nil
-                let alreadyShown = self.fastReactionContext != nil
                 self.fastReactionContext = nil
                 self.lastLatencyMs = result.metrics.elapsedMs
                 self.lastPredictionAtByChat[effectiveConversationKey] = Date()
 
-                let rawReactions: [ReactionSuggestion]
-                if let fastOutcome = self.latestDecisionReactionResult,
-                   fastOutcome.generation == gen,
-                   (!fastOutcome.result.selectedReactions.isEmpty || !effectivePolicy.alwaysShowReactions) {
-                    rawReactions = fastOutcome.result.selectedReactions
-                } else {
-                    rawReactions = result.reactions
-                }
-                self.latestDecisionReactionResult = nil
-
-                let filteredReactions = self.filterReactions(
-                    rawReactions,
-                    resolved: resolved,
-                    effectivePolicy: effectivePolicy
-                )
+                let readyReactions = self.dualTrackState.reactions
                 self.currentSuggestions = result.suggestions
-                self.currentReactions = filteredReactions
-                self.currentReactionTargetMessageId = resolved.lastMessageId
+                self.dualTrackState.text = .ready(result.suggestions, usedVisual: visualJPEG != nil)
                 self.cache.set(
                     cacheKey,
                     suggestions: result.suggestions,
-                    reactions: rawReactions,
+                    reactions: readyReactions,
                     usedVisualContext: visualJPEG != nil
                 )
                 if !resolved.isLastMessageFromSelf {
                     self.cache.setByFingerprint(
                         fpKey,
                         suggestions: result.suggestions,
-                        reactions: rawReactions,
+                        reactions: readyReactions,
                         usedVisualContext: visualJPEG != nil,
                         chatId: resolved.chatId,
                         chatType: resolved.chatType,
@@ -1485,7 +1524,8 @@ final class PredictionCoordinator {
                         parentChatName: resolved.parentChatName
                     )
                 }
-                if !alreadyShown {
+                if self.dualTrackImpressionNotedGen != gen {
+                    self.dualTrackImpressionNotedGen = gen
                     self.noteShown(key, chatId: resolved.chatId, chatType: resolved.chatType, policy: effectivePolicy, manual: manual)
                 }
                 self.recordTelemetryShown(
@@ -1494,33 +1534,36 @@ final class PredictionCoordinator {
                     policyVersion: effectivePolicy.policyVersion,
                     triggerSource: manual ? "manual-live" : "auto-live",
                     pills: result.suggestions.map(\.text),
-                    shownReactions: filteredReactions.map(\.emojiType),
+                    shownReactions: readyReactions.map(\.emojiType),
                     latencyMs: result.metrics.elapsedMs,
                     modelName: self.config.model
                 )
-                self.overlay.show(
-                    .suggestions(result.suggestions, reactions: filteredReactions, usedVisual: visualJPEG != nil),
-                    windowFrameCG: self.axMonitor.latestWindowFrameCG,
-                    inputBoxFrameCG: self.axMonitor.latestInputFrameCG
-                )
-                AppLog.info("Overlay show state=suggestions source=\(swrHit != nil ? "swr-refresh-live" : "live") count=\(result.suggestions.count) reactions=\(filteredReactions.count)")
-                self.syncHotkeyState()
-                self.onStateChanged?()
+                self.renderDualTrackOverlay(fallbackSnapshot: snapshot)
+                AppLog.info("Text track ready source=\(swrHit != nil ? "swr-refresh-live" : "live") count=\(result.suggestions.count) reactionsReady=\(readyReactions.count) reactionPending=\(self.dualTrackState.reaction == .loading)")
             } catch where CancellationCheck.isCancelled(error) {
                 return
             } catch {
                 guard gen == self.predictionGeneration else { return }
                 self.predictionTask = nil
-                self.fastReactionTask?.cancel()
-                self.fastReactionTask = nil
-                self.latestDecisionReactionResult = nil
-                self.fastReactionContext = nil
-                AppLog.error("Prediction request failed: \(error.localizedDescription)")
-                AppLog.info("Overlay hide reason=error")
-                self.overlay.hide()
-                self.syncHotkeyState()
+                self.dualTrackState.text = .failed
+                AppLog.error("Text track failed (reaction track unaffected): \(error.localizedDescription)")
+                self.renderDualTrackOverlay(fallbackSnapshot: snapshot)
             }
         }
+    }
+
+    private func renderDualTrackOverlay(fallbackSnapshot: AXChatSnapshot) {
+        let nextState = dualTrackState.toOverlayDisplayState()
+        if nextState == .hidden {
+            AppLog.info("Overlay hide reason=dualTrackEmpty")
+            overlay.hide()
+        } else {
+            let winFrame = axMonitor.latestWindowFrameCG.width > 50 ? axMonitor.latestWindowFrameCG : fallbackSnapshot.windowFrameCG
+            let inputFrame = axMonitor.latestInputFrameCG ?? fallbackSnapshot.inputBoxFrameCG
+            overlay.show(nextState, windowFrameCG: winFrame, inputBoxFrameCG: inputFrame)
+        }
+        syncHotkeyState()
+        onStateChanged?()
     }
 
     private func showMockSuggestions(windowFrameCG: CGRect, inputBoxFrameCG: CGRect?) {
@@ -1633,7 +1676,7 @@ final class PredictionCoordinator {
         predictionTask = nil
         fastReactionTask?.cancel()
         fastReactionTask = nil
-        latestDecisionReactionResult = nil
+        dualTrackState = DualTrackOverlayState()
         debounceTask?.cancel()
         reactionFeedbackTask?.cancel()
         reactionFeedbackTask = nil
@@ -1672,7 +1715,7 @@ final class PredictionCoordinator {
                 pills: [],
                 shownReactions: currentReactions.map(\.emojiType),
                 latencyMs: fastCtx.latencyMs,
-                modelName: config.decisionModel,
+                modelName: fastCtx.modelName,
                 threadId: fastCtx.threadId
             )
             eventId = newEventId
@@ -1792,7 +1835,7 @@ final class PredictionCoordinator {
         predictionTask = nil
         fastReactionTask?.cancel()
         fastReactionTask = nil
-        latestDecisionReactionResult = nil
+        dualTrackState = DualTrackOverlayState()
         fastReactionContext = nil
         let shouldSend = AdoptPolicy.shouldSend(
             action: config.adoptAction,
@@ -1859,7 +1902,7 @@ final class PredictionCoordinator {
         predictionTask?.cancel()
         fastReactionTask?.cancel()
         fastReactionTask = nil
-        latestDecisionReactionResult = nil
+        dualTrackState = DualTrackOverlayState()
         fastReactionContext = nil
         reactionFeedbackTask?.cancel()
         reactionFeedbackTask = nil
@@ -1880,7 +1923,7 @@ final class PredictionCoordinator {
         predictionTask = nil
         fastReactionTask?.cancel()
         fastReactionTask = nil
-        latestDecisionReactionResult = nil
+        dualTrackState = DualTrackOverlayState()
         fastReactionContext = nil
         reactionFeedbackTask?.cancel()
         reactionFeedbackTask = nil

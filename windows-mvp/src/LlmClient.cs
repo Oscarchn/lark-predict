@@ -20,6 +20,32 @@ namespace LarkPredictWin
         public bool FromCache { get; set; }
     }
 
+    public sealed class ReactionPredictionResult
+    {
+        public List<ReactionSuggestion> Reactions { get; set; }
+        public long ElapsedMs { get; set; }
+        public string ModelUsed { get; set; }
+
+        public ReactionPredictionResult()
+        {
+            Reactions = new List<ReactionSuggestion>();
+            ModelUsed = "";
+        }
+    }
+
+    public sealed class ContinuationResult
+    {
+        public string Continuation { get; set; }
+        public long ElapsedMs { get; set; }
+        public string ModelUsed { get; set; }
+
+        public ContinuationResult()
+        {
+            Continuation = "";
+            ModelUsed = "";
+        }
+    }
+
     public sealed class ConnectionTestResult
     {
         public bool Ok { get; set; }
@@ -95,11 +121,11 @@ namespace LarkPredictWin
         }
 
         public async Task<PredictionResult> PredictRepliesAsync(
-            AppConfig cfg, EffectiveChatPolicy policy, string apiKey, FeishuChatSnapshot snap, byte[] screenshotJpeg, CancellationToken ct)
+            AppConfig cfg, EffectiveChatPolicy policy, string apiKey, FeishuChatSnapshot snap, byte[] screenshotJpeg, CancellationToken ct, LarkCliResolvedContext larkCtx = null)
         {
             var sw = Stopwatch.StartNew();
             string sysPrompt = BuildSystemPrompt(cfg, policy);
-            string userPrompt = BuildUserPrompt(snap, policy, screenshotJpeg != null && screenshotJpeg.Length > 0);
+            string userPrompt = BuildUserPrompt(snap, larkCtx, policy, screenshotJpeg != null && screenshotJpeg.Length > 0);
 
             bool usedVisual = screenshotJpeg != null && screenshotJpeg.Length > 0;
             string raw = null;
@@ -108,7 +134,7 @@ namespace LarkPredictWin
             {
                 raw = await SendRawTextAsync(
                     cfg.ProviderKind, cfg.BaseUrl, cfg.Model, apiKey, cfg.ProxyUrl,
-                    sysPrompt, userPrompt, usedVisual ? screenshotJpeg : null, false, 22, ct);
+                    sysPrompt, userPrompt, usedVisual ? screenshotJpeg : null, false, false, 22, ct);
             }
             catch (Exception ex)
             {
@@ -119,10 +145,10 @@ namespace LarkPredictWin
             if (retryTextOnly)
             {
                 usedVisual = false;
-                userPrompt = BuildUserPrompt(snap, policy, false);
+                userPrompt = BuildUserPrompt(snap, larkCtx, policy, false);
                 raw = await SendRawTextAsync(
                     cfg.ProviderKind, cfg.BaseUrl, cfg.Model, apiKey, cfg.ProxyUrl,
-                    sysPrompt, userPrompt, null, false, 22, ct);
+                    sysPrompt, userPrompt, null, false, false, 22, ct);
             }
 
             sw.Stop();
@@ -133,6 +159,84 @@ namespace LarkPredictWin
                 ElapsedMs = sw.ElapsedMilliseconds,
                 UsedVisual = usedVisual,
                 FromCache = false
+            };
+        }
+
+        /// <summary>
+        /// Independent non-Decision reaction matching track across all BYOK providers.
+        /// Uses lightweight fast JSON mode so emoji droplets never wait on text replies.
+        /// </summary>
+        public async Task<ReactionPredictionResult> PredictReactionsAsync(
+            AppConfig cfg, EffectiveChatPolicy policy, string apiKey, FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, CancellationToken ct)
+        {
+            var sw = Stopwatch.StartNew();
+            string model = cfg.EffectiveReactionModel();
+            string chatType = (larkCtx != null && !string.IsNullOrEmpty(larkCtx.ChatType)) ? larkCtx.ChatType : "group";
+            var lastReactions = larkCtx != null ? larkCtx.LastMessageReactions : null;
+
+            var colleagueEmojis = new List<string>();
+            if (lastReactions != null)
+            {
+                foreach (var r in lastReactions)
+                {
+                    if (!r.IncludesSelf && FeishuReactionCatalog.IsAutoFollowAlongAllowed(r.EmojiType))
+                        colleagueEmojis.Add(r.EmojiType);
+                }
+            }
+
+            var pool = FeishuReactionCatalog.BuildCandidatePool(
+                chatType,
+                policy != null ? policy.PreferredReactionEmojis : null,
+                policy != null ? policy.PerChatPreferredReactionEmojis : null,
+                colleagueEmojis);
+
+            string sysPrompt = BuildReactionSystemPrompt(policy, chatType, pool);
+            string userPrompt = BuildReactionUserPrompt(snap, larkCtx, chatType, lastReactions);
+
+            string raw = await SendRawTextAsync(
+                cfg.ProviderKind, cfg.BaseUrl, model, apiKey, cfg.ProxyUrl,
+                sysPrompt, userPrompt, null, false, true, 12, ct);
+            sw.Stop();
+
+            var parsed = ParseReactionsJson(raw);
+            var finalized = FeishuReactionCatalog.FinalizeReactions(parsed, chatType, lastReactions, policy);
+            return new ReactionPredictionResult
+            {
+                Reactions = finalized,
+                ElapsedMs = sw.ElapsedMilliseconds,
+                ModelUsed = model
+            };
+        }
+
+        /// <summary>
+        /// Lightweight Tab typing continuation: completes the unsent draft suffix (<= 20 chars)
+        /// without repeating what the user already typed.
+        /// </summary>
+        public async Task<ContinuationResult> PredictContinuationAsync(
+            AppConfig cfg, string apiKey, FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, string draftText, CancellationToken ct)
+        {
+            var sw = Stopwatch.StartNew();
+            string model = cfg.EffectiveContinuationModel();
+            string cleanDraft = (draftText ?? "").TrimEnd('\r', '\n');
+            if (cleanDraft.Trim().Length < 2)
+            {
+                return new ContinuationResult { Continuation = "", ElapsedMs = 0, ModelUsed = model };
+            }
+
+            string sysPrompt = BuildContinuationSystemPrompt(cfg);
+            string userPrompt = BuildContinuationUserPrompt(snap, larkCtx, cleanDraft);
+
+            string raw = await SendRawTextAsync(
+                cfg.ProviderKind, cfg.BaseUrl, model, apiKey, cfg.ProxyUrl,
+                sysPrompt, userPrompt, null, false, true, 8, ct);
+            sw.Stop();
+
+            string suffix = ParseContinuationJson(raw, cleanDraft);
+            return new ContinuationResult
+            {
+                Continuation = suffix,
+                ElapsedMs = sw.ElapsedMilliseconds,
+                ModelUsed = model
             };
         }
 
@@ -150,15 +254,55 @@ namespace LarkPredictWin
             var sw = Stopwatch.StartNew();
             string raw = await SendRawTextAsync(
                 kind, baseUrl, model, expertApiKey, proxy,
-                sysPrompt, userPrompt, null, true, 100, ct);
-            sw.Stop();
+                sysPrompt, userPrompt, null, true, false, 100, ct);
 
-            return ParseEvolutionJson(raw, model, sw.ElapsedMilliseconds, summary.ReconciledTotal, currentPolicy.Version);
+            var rec = ParseEvolutionJson(raw, model, sw.ElapsedMilliseconds, summary.ReconciledTotal, currentPolicy.Version);
+
+            // Deterministic validation + 1x automatic repair retry (aligned with macOS StrategyEvolution)
+            if (rec.Proposal != null && rec.Proposal.ShouldUpdate)
+            {
+                var review = StrategyProposalValidator.Validate(rec.Proposal, currentPolicy, false);
+                if (!review.Valid && !ct.IsCancellationRequested)
+                {
+                    AppLog.Info("Evolution proposal failed validation (" + string.Join("; ", review.Errors) + "), running 1x repair retry...");
+                    var repairSb = new StringBuilder();
+                    repairSb.AppendLine(userPrompt);
+                    repairSb.AppendLine();
+                    repairSb.AppendLine("=== 上一次输出未通过确定性校验，请严格修复以下错误后重新输出完整纯 JSON ===");
+                    foreach (var err in review.Errors)
+                    {
+                        repairSb.AppendLine("- " + err);
+                    }
+                    try
+                    {
+                        string repairedRaw = await SendRawTextAsync(
+                            kind, baseUrl, model, expertApiKey, proxy,
+                            sysPrompt, repairSb.ToString(), null, true, false, 90, ct);
+                        var repairedRec = ParseEvolutionJson(repairedRaw, model, sw.ElapsedMilliseconds, summary.ReconciledTotal, currentPolicy.Version);
+                        rec = repairedRec;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Error("Evolution repair retry failed: " + ex.Message);
+                    }
+                }
+            }
+
+            sw.Stop();
+            rec.ElapsedMs = sw.ElapsedMilliseconds;
+            return rec;
         }
 
         private async Task<string> SendRawTextAsync(
             string providerKind, string baseUrl, string model, string apiKey, string proxyUrl,
             string sysPrompt, string userPrompt, byte[] jpegBytes, bool highThinking, int timeoutSec, CancellationToken ct)
+        {
+            return await SendRawTextAsync(providerKind, baseUrl, model, apiKey, proxyUrl, sysPrompt, userPrompt, jpegBytes, highThinking, false, timeoutSec, ct);
+        }
+
+        private async Task<string> SendRawTextAsync(
+            string providerKind, string baseUrl, string model, string apiKey, string proxyUrl,
+            string sysPrompt, string userPrompt, byte[] jpegBytes, bool highThinking, bool fastShortJson, int timeoutSec, CancellationToken ct)
         {
             string cleanBase = (baseUrl ?? "").Trim().TrimEnd('/');
             string cleanModel = (model ?? "").Trim();
@@ -169,18 +313,18 @@ namespace LarkPredictWin
             {
                 if (string.Equals(providerKind, "gemini", StringComparison.OrdinalIgnoreCase))
                 {
-                    return await CallGeminiAsync(client, cleanBase, cleanModel, apiKey, sysPrompt, userPrompt, jpegBytes, highThinking, ct);
+                    return await CallGeminiAsync(client, cleanBase, cleanModel, apiKey, sysPrompt, userPrompt, jpegBytes, highThinking, fastShortJson, ct);
                 }
                 else
                 {
-                    return await CallOpenAiWithFallbackAsync(client, cleanBase, cleanModel, apiKey, sysPrompt, userPrompt, jpegBytes, ct);
+                    return await CallOpenAiWithFallbackAsync(client, cleanBase, cleanModel, apiKey, sysPrompt, userPrompt, jpegBytes, fastShortJson, ct);
                 }
             }
         }
 
         private static async Task<string> CallGeminiAsync(
             HttpClient client, string baseUrl, string model, string apiKey,
-            string sysPrompt, string userPrompt, byte[] jpegBytes, bool highThinking, CancellationToken ct)
+            string sysPrompt, string userPrompt, byte[] jpegBytes, bool highThinking, bool fastShortJson, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(apiKey))
                 throw new InvalidOperationException("请先填写 Gemini API Key");
@@ -200,7 +344,12 @@ namespace LarkPredictWin
                 });
             }
 
-            var genConfig = new Dictionary<string, object> { { "temperature", highThinking ? 0.25 : 0.45 } };
+            double temp = fastShortJson ? 0.2 : (highThinking ? 0.25 : 0.45);
+            var genConfig = new Dictionary<string, object> { { "temperature", temp } };
+            if (fastShortJson)
+            {
+                genConfig["maxOutputTokens"] = 320;
+            }
             string lower = model.ToLowerInvariant();
             if (highThinking && (lower.Contains("neon") || lower.Contains("hydrogen") || lower.Contains("pro")))
             {
@@ -209,6 +358,7 @@ namespace LarkPredictWin
             }
             else if (lower.Contains("hydrogen"))
             {
+                // Safety: gemini-4-hydrogen rejects MINIMAL; must use LOW
                 genConfig["thinkingConfig"] = new Dictionary<string, object> { { "thinkingLevel", "LOW" } };
             }
             else if (lower.Contains("flash-lite") && lower.Contains("3.5"))
@@ -257,7 +407,7 @@ namespace LarkPredictWin
 
         private static async Task<string> CallOpenAiWithFallbackAsync(
             HttpClient client, string baseUrl, string model, string apiKey,
-            string sysPrompt, string userPrompt, byte[] jpegBytes, CancellationToken ct)
+            string sysPrompt, string userPrompt, byte[] jpegBytes, bool fastShortJson, CancellationToken ct)
         {
             if (baseUrl.EndsWith("/responses", StringComparison.OrdinalIgnoreCase))
             {
@@ -267,7 +417,7 @@ namespace LarkPredictWin
             bool fallbackToResponses = false;
             try
             {
-                return await CallOpenAiChatCompletionsAsync(client, baseUrl, model, apiKey, sysPrompt, userPrompt, jpegBytes, ct);
+                return await CallOpenAiChatCompletionsAsync(client, baseUrl, model, apiKey, sysPrompt, userPrompt, jpegBytes, fastShortJson, ct);
             }
             catch (HttpStatusException hex)
             {
@@ -301,7 +451,7 @@ namespace LarkPredictWin
 
         private static async Task<string> CallOpenAiChatCompletionsAsync(
             HttpClient client, string baseUrl, string model, string apiKey,
-            string sysPrompt, string userPrompt, byte[] jpegBytes, CancellationToken ct)
+            string sysPrompt, string userPrompt, byte[] jpegBytes, bool fastShortJson, CancellationToken ct)
         {
             string url = baseUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
                 ? baseUrl
@@ -328,7 +478,7 @@ namespace LarkPredictWin
             var body = new Dictionary<string, object>
             {
                 { "model", model },
-                { "temperature", 0.45 },
+                { "temperature", fastShortJson ? 0.2 : 0.45 },
                 { "messages", new object[]
                     {
                         new Dictionary<string, object> { { "role", "system" }, { "content", sysPrompt } },
@@ -336,6 +486,10 @@ namespace LarkPredictWin
                     }
                 }
             };
+            if (fastShortJson)
+            {
+                body["max_tokens"] = 320;
+            }
 
             using (var req = new HttpRequestMessage(HttpMethod.Post, url))
             {
@@ -451,16 +605,34 @@ namespace LarkPredictWin
             return sb.ToString();
         }
 
-        private static string BuildUserPrompt(FeishuChatSnapshot snap, EffectiveChatPolicy policy, bool hasVisual)
+        private static string BuildUserPrompt(FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, EffectiveChatPolicy policy, bool hasVisual)
         {
             int limit = policy != null ? Math.Max(4, Math.Min(20, policy.MaxContextMessages)) : 12;
             var sb = new StringBuilder();
-            sb.AppendLine("当前会话：" + (string.IsNullOrEmpty(snap.ChatName) ? "未命名会话" : snap.ChatName));
+            string chatName = (larkCtx != null && !string.IsNullOrEmpty(larkCtx.ChatName))
+                ? larkCtx.ChatName
+                : (snap != null && !string.IsNullOrEmpty(snap.ChatName) ? snap.ChatName : "未命名会话");
+            string chatTypeLabel = (larkCtx != null && FeishuReactionCatalog.IsCasualChatType(larkCtx.ChatType))
+                ? "私聊"
+                : (larkCtx != null ? "群聊" : "");
+            sb.AppendLine("当前会话：" + chatName + (chatTypeLabel.Length > 0 ? ("（" + chatTypeLabel + "）") : ""));
             if (hasVisual)
                 sb.AppendLine("（已附带当前飞书聊天区底部截图；注意飞书默认全员靠左同侧布局，请结合名字、气泡颜色和图片内容准确理解是谁说的以及说了什么。）");
             sb.AppendLine();
             sb.AppendLine("近期可见对话（按时间从上到下；其中 [我] 是你本人发出的消息，其他名字是对方发出的消息）：");
-            if (snap.Messages != null && snap.Messages.Count > 0)
+
+            bool lastIsSelf = snap != null && snap.IsLastMessageFromSelf;
+            if (larkCtx != null && larkCtx.Messages != null && larkCtx.Messages.Count > 0)
+            {
+                lastIsSelf = larkCtx.IsLastMessageFromSelf;
+                foreach (var m in larkCtx.Messages.Skip(Math.Max(0, larkCtx.Messages.Count - limit)))
+                {
+                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.SenderName) ? "对方" : m.SenderName);
+                    string body = (m.Text ?? "").Length > 220 ? m.Text.Substring(0, 220) + "…" : (m.Text ?? "");
+                    sb.AppendLine("[" + who + "]: " + body);
+                }
+            }
+            else if (snap != null && snap.Messages != null && snap.Messages.Count > 0)
             {
                 foreach (var m in snap.Messages.Skip(Math.Max(0, snap.Messages.Count - limit)))
                 {
@@ -474,7 +646,7 @@ namespace LarkPredictWin
                 sb.AppendLine("（未读取到文字，请结合截图或会话名给出礼貌简短的切入回复）");
             }
 
-            if (snap.IsLastMessageFromSelf)
+            if (lastIsSelf)
             {
                 sb.AppendLine();
                 sb.AppendLine("（注：最后一条消息是 [我] 本人发出的；请严格站在 [我] 的视角，给出 3 条自然的补充说明、跟进追问或承接下一句的短句，绝不要重复自己刚说过的话，也不要把 [我] 说的话当成对方说的。）");
@@ -484,31 +656,159 @@ namespace LarkPredictWin
             return sb.ToString();
         }
 
+        private static string BuildReactionSystemPrompt(EffectiveChatPolicy policy, string chatType, List<ReactionSpec> pool)
+        {
+            int maxReactions = policy != null ? Math.Max(1, Math.Min(3, policy.MaxReactions)) : 2;
+            string sensitivity = policy != null ? policy.ReactionSensitivity : "balanced";
+            bool alwaysShow = policy != null && policy.AlwaysShowReactions;
+            bool isCasual = FeishuReactionCatalog.IsCasualChatType(chatType);
+
+            var sb = new StringBuilder();
+            sb.AppendLine("你是飞书（Lark）消息「一键表情表态」选择器。只需给对方最后一条消息推荐最贴切的表情反应，不要生成任何文字回复。");
+            sb.AppendLine("严格输出纯 JSON（不要 Markdown 代码块、不要解释）：");
+            sb.AppendLine("{\"reactions\":[{\"emojiType\":\"枚举名\",\"label\":\"2到4字中文短标签\"}]}");
+            sb.AppendLine();
+            sb.AppendLine("规则：");
+            sb.AppendLine(string.Format("1. 最多返回 {0} 个最自然、最符合语境且不重复的 emojiType，必须从下方候选池精确选择（区分大小写）。", maxReactions));
+            sb.AppendLine("2. 当前会话类型：" + (isCasual ? "私聊（可使用轻松、调侃表情）" : "工作群/话题群（优先稳重职场表态，除非同事已先贴同款跟贴）") + "；灵敏度：" + sensitivity + "。");
+            if (alwaysShow)
+                sb.AppendLine("3. 只要对方消息能用表态表达收到/认同/感谢/跟进/鼓励，就返回 1~" + maxReactions + " 个最合适候选。");
+            else
+                sb.AppendLine("3. 若消息是复杂提问或不适合用表情表态，可返回空数组 {\"reactions\":[]}。");
+
+            if (policy != null && policy.ReactionTriggerHints != null && policy.ReactionTriggerHints.Count > 0)
+            {
+                foreach (var h in policy.ReactionTriggerHints.Take(4))
+                {
+                    sb.AppendLine("- 表态提示：" + h);
+                }
+            }
+            sb.AppendLine();
+            sb.AppendLine("可用候选 emojiType 列表（格式：emojiType=含义）：");
+            var entries = new List<string>();
+            foreach (var spec in pool)
+            {
+                entries.Add(spec.EmojiType + "=" + spec.DefaultLabel + "(" + spec.Criteria + ")");
+            }
+            sb.AppendLine(string.Join("；", entries));
+            return sb.ToString();
+        }
+
+        private static string BuildReactionUserPrompt(
+            FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, string chatType, List<MessageReactionSummary> lastReactions)
+        {
+            var sb = new StringBuilder();
+            string chatName = (larkCtx != null && !string.IsNullOrEmpty(larkCtx.ChatName))
+                ? larkCtx.ChatName
+                : (snap != null ? (snap.ChatName ?? "") : "");
+            sb.AppendLine("会话：" + chatName + "（" + (FeishuReactionCatalog.IsCasualChatType(chatType) ? "私聊" : "群聊") + "）");
+            sb.AppendLine("最近对话（仅取最后 6 条）：");
+
+            if (larkCtx != null && larkCtx.Messages != null && larkCtx.Messages.Count > 0)
+            {
+                foreach (var m in larkCtx.Messages.Skip(Math.Max(0, larkCtx.Messages.Count - 6)))
+                {
+                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.SenderName) ? "对方" : m.SenderName);
+                    string body = (m.Text ?? "").Length > 160 ? m.Text.Substring(0, 160) + "…" : (m.Text ?? "");
+                    sb.AppendLine("[" + who + "]: " + body);
+                }
+            }
+            else if (snap != null && snap.Messages != null && snap.Messages.Count > 0)
+            {
+                foreach (var m in snap.Messages.Skip(Math.Max(0, snap.Messages.Count - 6)))
+                {
+                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.Sender) ? "对方" : m.Sender);
+                    string body = m.Text.Length > 160 ? m.Text.Substring(0, 160) + "…" : m.Text;
+                    sb.AppendLine("[" + who + "]: " + body);
+                }
+            }
+
+            if (lastReactions != null && lastReactions.Count > 0)
+            {
+                var rxParts = new List<string>();
+                foreach (var r in lastReactions.Take(6))
+                {
+                    rxParts.Add(r.EmojiType + "×" + r.Count + (r.IncludesSelf ? "(含我)" : ""));
+                }
+                sb.AppendLine("最后一条消息已有表态：" + string.Join("、", rxParts) + "（不要重复推荐「含我」的表情；同事已贴的安全表情可考虑优先跟贴）。");
+            }
+            sb.AppendLine("请只针对最后一条对方消息返回表情表态 JSON：");
+            return sb.ToString();
+        }
+
+        private static string BuildContinuationSystemPrompt(AppConfig cfg)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("你是飞书输入法级「行内续写」助手。用户正在飞书输入框打字并短暂停顿，请只补全用户还没打完的后半句。");
+            if (!string.IsNullOrWhiteSpace(cfg.UserRoleContext))
+                sb.AppendLine("- 用户角色：" + cfg.UserRoleContext.Trim());
+            sb.AppendLine("严格规则：");
+            sb.AppendLine("1. 必须输出纯 JSON：{\"continuation\":\"仅续写的后半段文字\"}。");
+            sb.AppendLine("2. 绝对不要重复用户已输入的任何前缀文字，只返回紧接在光标后的剩余部分。");
+            sb.AppendLine("3. 续写长度严格 <= 20 字，单行自然口语，无 Markdown，无引号；若草稿已经语义完整或不确定如何接，返回 {\"continuation\":\"\"}。");
+            return sb.ToString();
+        }
+
+        private static string BuildContinuationUserPrompt(FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, string draftText)
+        {
+            var sb = new StringBuilder();
+            string chatName = (larkCtx != null && !string.IsNullOrEmpty(larkCtx.ChatName))
+                ? larkCtx.ChatName
+                : (snap != null ? (snap.ChatName ?? "") : "");
+            sb.AppendLine("会话：" + chatName);
+            sb.AppendLine("最近 5 条对话：");
+            if (larkCtx != null && larkCtx.Messages != null && larkCtx.Messages.Count > 0)
+            {
+                foreach (var m in larkCtx.Messages.Skip(Math.Max(0, larkCtx.Messages.Count - 5)))
+                {
+                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.SenderName) ? "对方" : m.SenderName);
+                    string body = (m.Text ?? "").Length > 140 ? m.Text.Substring(0, 140) + "…" : (m.Text ?? "");
+                    sb.AppendLine("[" + who + "]: " + body);
+                }
+            }
+            else if (snap != null && snap.Messages != null && snap.Messages.Count > 0)
+            {
+                foreach (var m in snap.Messages.Skip(Math.Max(0, snap.Messages.Count - 5)))
+                {
+                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.Sender) ? "对方" : m.Sender);
+                    string body = m.Text.Length > 140 ? m.Text.Substring(0, 140) + "…" : m.Text;
+                    sb.AppendLine("[" + who + "]: " + body);
+                }
+            }
+            sb.AppendLine();
+            sb.AppendLine("用户当前输入框已打完的草稿（请严格接着末尾续写，不要重复这部分）：");
+            sb.AppendLine(draftText);
+            sb.AppendLine("请输出 JSON：");
+            return sb.ToString();
+        }
+
         private static string BuildEvolutionSystemPrompt()
         {
             var sb = new StringBuilder();
             sb.AppendLine("你是飞书回复预测助手 LarkPredict 的「离线策略运营专家」。");
-            sb.AppendLine("你的职责：基于用户本地脱敏后的真实采纳指标、短句错题本和改写样本，诊断为什么某些预测没命中或 AI 味重，并提出安全、克制的策略参数热更新提案（policy.json）。");
+            sb.AppendLine("职责：基于本机近 14 天分版本成绩单、短句错题本、改写样本、门控拦截统计与表情命中数据，判断策略是否需要微调，并输出确定性的原子编辑清单（globalEdits / chatEdits）。");
             sb.AppendLine("严格红线：");
-            sb.AppendLine("1. 短回复胶囊只服务 ≤35 字的快回短句，绝不允许将 maxReplyChars 调超过 35；长文小作文已被隔离，不要试图把短胶囊改成长文。");
-            sb.AppendLine("2. 若样本量极少或当前表现已经很好，请诚实将 shouldUpdate 设为 false，不要为了改而改。");
-            sb.AppendLine("3. 必须严格输出纯 JSON（不要 Markdown 代码块、不要多余说明），格式如下：");
+            sb.AppendLine("1. 短回复胶囊只服务 ≤35 字的快回短句，绝不允许将 maxReplyChars 调超过 35；长文小作文已被隔离。");
+            sb.AppendLine("2. 若当前版本样本不足、表现已经很好、或换了模型不可比，请诚实将 shouldUpdate 设为 false，并让 globalEdits / chatEdits 为空数组。");
+            sb.AppendLine("3. 严禁给列表字段传入空数组 []（会触发空列表防误删拦截）；如需保留现值，请直接不要出现在 globalEdits / chatEdits 中。");
+            sb.AppendLine("4. 每条编辑项都必须包含清晰的 reason，且只能修改实际与当前策略不同的字段。");
+            sb.AppendLine("5. 允许的 globalEdits.field：maxReplyChars(8..35), cooldownSeconds(3..60), maxContextMessages(4..20), suppressInGroupUnlessMentioned(bool), quietModeEnabled(bool), quietAfterDismisses(1..5), quietAfterIgnores(2..10), toneDirectives(string[]), avoidPhrases(string[]), intentPresets(string[]), extraStyleSamples(string[]), reactionEnabled(bool), alwaysShowReactions(bool), reactionSensitivity(\"conservative\"|\"balanced\"|\"proactive\"), maxReactions(1..3), preferredReactionEmojis(string[]), reactionTriggerHints(string[])。");
+            sb.AppendLine("6. 允许的 chatEdits.field：maxReplyChars, maxContextMessages, suppressUnlessMentioned, quietModeEnabled, toneNote, reactionSensitivity, extraAvoidPhrases, preferredEmojis。");
+            sb.AppendLine("7. 必须严格输出纯 JSON（不要 Markdown 代码块、不要多余说明），格式如下：");
             sb.AppendLine("{");
             sb.AppendLine("  \"overallDiagnosis\": \"2-3句大白话总体体检结论\",");
             sb.AppendLine("  \"keyFindings\": [\"关键发现1\", \"关键发现2\"],");
             sb.AppendLine("  \"policyProposal\": {");
             sb.AppendLine("    \"shouldUpdate\": true,");
-            sb.AppendLine("    \"rationale\": \"为什么建议这样改（引用数据/样本证据）\",");
+            sb.AppendLine("    \"rationale\": \"整体为什么建议这样改（引用数据/样本证据）\",");
             sb.AppendLine("    \"expectedLift\": \"预期改善效果\",");
             sb.AppendLine("    \"confidence\": \"high|medium|low\",");
-            sb.AppendLine("    \"patch\": {");
-            sb.AppendLine("      \"maxReplyChars\": 20,");
-            sb.AppendLine("      \"toneDirectives\": [\"更简洁直接，少用感叹号\"],");
-            sb.AppendLine("      \"avoidPhrases\": [\"好的收到，辛苦了\"],");
-            sb.AppendLine("      \"intentPresets\": [\"确认\", \"追问\", \"推进\"],");
-            sb.AppendLine("      \"extraStyleSamples\": [\"从用户真实改写/手打里提炼的自然短句\"],");
-            sb.AppendLine("      \"perChatOverrides\": [{\"chatName\": \"某群名\", \"maxReplyChars\": 16, \"toneNote\": \"群内偏干脆推进\"}]");
-            sb.AppendLine("    }");
+            sb.AppendLine("    \"globalEdits\": [");
+            sb.AppendLine("      {\"field\": \"maxReplyChars\", \"value\": 20, \"reason\": \"近14天微调样本平均仅14字\"}");
+            sb.AppendLine("    ],");
+            sb.AppendLine("    \"chatEdits\": [");
+            sb.AppendLine("      {\"chatName\": \"某群名\", \"field\": \"toneNote\", \"value\": \"群内偏简短干脆\", \"reason\": \"该群用户手打回复均在10字内\"}");
+            sb.AppendLine("    ]");
             sb.AppendLine("  },");
             sb.AppendLine("  \"productSuggestions\": [\"可选：改参数解决不了的体验优化建议\"]");
             sb.AppendLine("}");
@@ -521,11 +821,30 @@ namespace LarkPredictWin
             sb.AppendLine("=== 当前生效策略 (v" + policy.Version + ") ===");
             sb.AppendLine(Json.Serialize(policy));
             sb.AppendLine();
-            sb.AppendLine("=== 本机运营指标摘要（长文小作文已自动隔离） ===");
-            sb.AppendLine(string.Format("总曝光={0} | 已核对={1} | 短句采纳率={2:P1} | 零改命中率={3:P1} | 小作文隔离占比={4:P1} | 打扰率={5:P1}",
-                sum.TotalShown, sum.ReconciledTotal, sum.ShortReplyHitRate, sum.ZeroEditHitRate, sum.LongFormRatio, sum.NoiseRate));
-            sb.AppendLine(string.Format("明细: exactHit={0}, editedHit={1}, assistedSeed={2}, shortMiss={3}, longFormIsolated={4}, noise={5}",
-                sum.ExactHitCount, sum.EditedHitCount, sum.AssistedSeedCount, sum.ShortMissCount, sum.LongFormIsolatedCount, sum.NoiseCount));
+            sb.AppendLine("=== 近 14 天总体指标（长文小作文与重复曝光已自动隔离） ===");
+            sb.AppendLine(string.Format("总曝光={0} | 已核对={1} | 核实命中率={2:P1} | 零改直发率={3:P1} | 总采纳率={4:P1} | 不回/打扰率={5:P1} | 小作文隔离占比={6:P1}",
+                sum.TotalShown, sum.ReconciledTotal, sum.ShortReplyHitRate, sum.ZeroEditHitRate, sum.AdoptionRate, sum.NoReplyRate, sum.LongFormRatio));
+            sb.AppendLine(string.Format("明细: exactHit={0}, editedHit={1}, assistedSeed={2}, reactionHit={3}/{4}曝光, shortMiss={5}, selectedUnverified={6}, longFormIsolated={7}, noise={8}",
+                sum.ExactHitCount, sum.EditedHitCount, sum.AssistedSeedCount, sum.ReactionHitCount, sum.ReactionShownCount, sum.ShortMissCount, sum.SelectedUnverifiedCount, sum.LongFormIsolatedCount, sum.NoiseCount));
+
+            if (sum.GateSuppressedTotals != null && sum.GateSuppressedTotals.Count > 0)
+            {
+                var parts = sum.GateSuppressedTotals.Select(kv => kv.Key + "=" + kv.Value).ToList();
+                sb.AppendLine("门控拦截累计：" + string.Join(", ", parts));
+            }
+
+            if (sum.VersionScoreboard != null && sum.VersionScoreboard.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("=== 近 14 天分版本成绩单 ===");
+                foreach (var r in sum.VersionScoreboard.Take(8))
+                {
+                    sb.AppendLine(string.Format("- v{0} ({1}) | 核对={2} | 核实命中={3}/{4} ({5:P0}) | 采纳率={6:P0} | 不回率={7:P0} | 未核实点选={8} | 表情命中={9} | 主模型={10} | 结论={11}",
+                        r.Version, r.FirstSeenDate, r.Impressions, r.VerifiedHits, r.InScope, r.VerifiedHitRate,
+                        r.AdoptionRate, r.NoReplyRate, r.SelectedUnverified, r.ReactionHits,
+                        string.IsNullOrEmpty(r.DominantModel) ? "-" : r.DominantModel, r.Conclusion));
+                }
+            }
 
             if (sum.PerChat != null && sum.PerChat.Count > 0)
             {
@@ -533,8 +852,8 @@ namespace LarkPredictWin
                 sb.AppendLine("=== 分会话表现 ===");
                 foreach (var c in sum.PerChat.Take(8))
                 {
-                    sb.AppendLine(string.Format("- [{0}] 曝光={1}, 短句命中={2}, 短句错题={3}, 小作文={4}, 打扰={5}, 命中率={6:P0}",
-                        c.ChatName, c.Shown, c.ShortHit, c.ShortMiss, c.LongForm, c.Noise, c.HitRate));
+                    sb.AppendLine(string.Format("- [{0}] 曝光={1}, 短句命中={2}, 短句错题={3}, 表情命中={4}, 小作文={5}, 打扰={6}, 命中率={7:P0}",
+                        c.ChatName, c.Shown, c.ShortHit, c.ShortMiss, c.ReactionHits, c.LongForm, c.Noise, c.HitRate));
                 }
             }
 
@@ -567,7 +886,7 @@ namespace LarkPredictWin
             }
 
             sb.AppendLine();
-            sb.AppendLine("请输出纯 JSON 诊断与策略提案：");
+            sb.AppendLine("请输出纯 JSON 诊断与原子编辑策略提案：");
             return sb.ToString();
         }
 
@@ -608,6 +927,96 @@ namespace LarkPredictWin
             return list;
         }
 
+        public static List<ReactionSuggestion> ParseReactionsJson(string raw)
+        {
+            var list = new List<ReactionSuggestion>();
+            if (string.IsNullOrWhiteSpace(raw)) return list;
+
+            string s = ExtractJsonObject(raw);
+            try
+            {
+                var obj = Json.DeserializeObject(s) as Dictionary<string, object>;
+                if (obj == null) return list;
+                object arrObj = null;
+                if (obj.ContainsKey("reactions")) arrObj = obj["reactions"];
+                else if (obj.ContainsKey("emojis")) arrObj = obj["emojis"];
+
+                var arr = arrObj as object[];
+                if (arr != null)
+                {
+                    foreach (var itemObj in arr)
+                    {
+                        if (itemObj is string)
+                        {
+                            string canonical = FeishuReactionCatalog.Normalize((string)itemObj);
+                            if (canonical != null) list.Add(new ReactionSuggestion(canonical, null));
+                            continue;
+                        }
+                        var item = itemObj as Dictionary<string, object>;
+                        if (item == null) continue;
+                        string et = GetStr(item, "emojiType");
+                        if (string.IsNullOrEmpty(et)) et = GetStr(item, "emoji_type");
+                        if (string.IsNullOrEmpty(et)) et = GetStr(item, "emoji");
+                        string canonicalCode = FeishuReactionCatalog.Normalize(et);
+                        if (canonicalCode == null) continue;
+                        string label = GetStr(item, "label");
+                        list.Add(new ReactionSuggestion(canonicalCode, label));
+                        if (list.Count >= 4) break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("ParseReactionsJson failed: " + ex.Message);
+            }
+            return list;
+        }
+
+        public static string ParseContinuationJson(string raw, string draftText)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string s = ExtractJsonObject(raw);
+            try
+            {
+                var obj = Json.DeserializeObject(s) as Dictionary<string, object>;
+                if (obj == null) return "";
+                string cont = GetStr(obj, "continuation");
+                if (string.IsNullOrEmpty(cont)) cont = GetStr(obj, "suffix");
+                cont = cont.Replace("\r", " ").Replace("\n", " ").Trim('"', '“', '”');
+                if (cont.Length == 0) return "";
+
+                // Strip accidental repetition of draft prefix
+                string cleanDraft = (draftText ?? "").Trim();
+                if (cleanDraft.Length > 0 && cont.StartsWith(cleanDraft, StringComparison.OrdinalIgnoreCase))
+                {
+                    cont = cont.Substring(cleanDraft.Length);
+                }
+                else if (cleanDraft.Length >= 3)
+                {
+                    // Check partial tail overlap (e.g. draft ends with "明天下午", model starts with "下午3点")
+                    int maxOverlap = Math.Min(cleanDraft.Length, Math.Min(cont.Length, 12));
+                    for (int len = maxOverlap; len >= 2; len--)
+                    {
+                        string tail = cleanDraft.Substring(cleanDraft.Length - len);
+                        if (cont.StartsWith(tail, StringComparison.OrdinalIgnoreCase))
+                        {
+                            cont = cont.Substring(len);
+                            break;
+                        }
+                    }
+                }
+
+                cont = cont.TrimEnd();
+                if (cont.Length > 24) cont = cont.Substring(0, 24);
+                return cont;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("ParseContinuationJson failed: " + ex.Message);
+                return "";
+            }
+        }
+
         public static EvolutionRunRecord ParseEvolutionJson(string raw, string model, long elapsedMs, int sampleCount, int baseVersion)
         {
             var rec = new EvolutionRunRecord
@@ -637,57 +1046,333 @@ namespace LarkPredictWin
                     ShouldUpdate = shouldUpdate,
                     Rationale = GetStr(propDict, "rationale"),
                     ExpectedLift = GetStr(propDict, "expectedLift"),
-                    Confidence = GetStr(propDict, "confidence")
+                    Confidence = GetStr(propDict, "confidence"),
+                    Changes = new List<PolicyChange>(),
+                    EditAssemblyErrors = new List<string>()
                 };
                 if (string.IsNullOrEmpty(prop.Confidence)) prop.Confidence = "medium";
 
-                var patchDict = propDict.ContainsKey("patch") ? propDict["patch"] as Dictionary<string, object> : null;
-                if (patchDict != null)
+                bool hasAtomicEdits = propDict.ContainsKey("globalEdits") || propDict.ContainsKey("chatEdits");
+                if (hasAtomicEdits)
                 {
-                    var patch = new PolicyPatch
-                    {
-                        MaxReplyChars = GetNullableInt(patchDict, "maxReplyChars"),
-                        CooldownSeconds = GetNullableInt(patchDict, "cooldownSeconds"),
-                        MaxContextMessages = GetNullableInt(patchDict, "maxContextMessages"),
-                        SuppressInGroupUnlessMentioned = GetNullableBool(patchDict, "suppressInGroupUnlessMentioned"),
-                        ToneDirectives = GetStrList(patchDict, "toneDirectives"),
-                        AvoidPhrases = GetStrList(patchDict, "avoidPhrases"),
-                        IntentPresets = GetStrList(patchDict, "intentPresets"),
-                        ExtraStyleSamples = GetStrList(patchDict, "extraStyleSamples"),
-                        PerChatOverrides = new List<ChatPolicyOverride>()
-                    };
-                    if (patch.MaxReplyChars.HasValue)
-                        patch.MaxReplyChars = Math.Max(8, Math.Min(35, patch.MaxReplyChars.Value));
-
-                    var ovArr = patchDict.ContainsKey("perChatOverrides") ? patchDict["perChatOverrides"] as object[] : null;
-                    if (ovArr != null)
-                    {
-                        foreach (var ovObj in ovArr)
-                        {
-                            var od = ovObj as Dictionary<string, object>;
-                            if (od == null) continue;
-                            string cn = GetStr(od, "chatName");
-                            if (string.IsNullOrEmpty(cn)) continue;
-                            var ov = new ChatPolicyOverride
-                            {
-                                ChatName = cn,
-                                MaxReplyChars = GetNullableInt(od, "maxReplyChars"),
-                                SuppressUnlessMentioned = GetNullableBool(od, "suppressUnlessMentioned"),
-                                MaxContextMessages = GetNullableInt(od, "maxContextMessages"),
-                                ToneNote = GetStr(od, "toneNote"),
-                                ExtraAvoidPhrases = GetStrList(od, "extraAvoidPhrases")
-                            };
-                            if (ov.MaxReplyChars.HasValue)
-                                ov.MaxReplyChars = Math.Max(8, Math.Min(35, ov.MaxReplyChars.Value));
-                            patch.PerChatOverrides.Add(ov);
-                        }
-                    }
-                    prop.Patch = patch;
+                    AssembleAtomicEdits(propDict, prop);
                 }
+                else
+                {
+                    ParseLegacyPatch(propDict, prop);
+                }
+
                 rec.Proposal = prop;
                 rec.Status = shouldUpdate && prop.Patch != null ? "pending" : "no_change";
             }
             return rec;
+        }
+
+        private static void AssembleAtomicEdits(Dictionary<string, object> propDict, PolicyProposal prop)
+        {
+            var patch = new PolicyPatch { PerChatOverrides = new List<ChatPolicyOverride>() };
+            bool anyEdit = false;
+
+            var globalArr = propDict.ContainsKey("globalEdits") ? propDict["globalEdits"] as object[] : null;
+            if (globalArr != null)
+            {
+                foreach (var itemObj in globalArr)
+                {
+                    var ed = itemObj as Dictionary<string, object>;
+                    if (ed == null) continue;
+                    string field = GetStr(ed, "field");
+                    string reason = GetStr(ed, "reason");
+                    object val = ed.ContainsKey("value") ? ed["value"] : null;
+                    if (string.IsNullOrEmpty(field))
+                    {
+                        prop.EditAssemblyErrors.Add("globalEdits 存在缺少 field 的项");
+                        continue;
+                    }
+                    anyEdit = true;
+                    prop.Changes.Add(new PolicyChange { Field = field, Reason = reason });
+
+                    string fl = field.ToLowerInvariant();
+                    if (fl == "maxreplychars")
+                    {
+                        int? v = ParseObjInt(val);
+                        if (v.HasValue) patch.MaxReplyChars = Math.Max(8, Math.Min(35, v.Value));
+                        else prop.EditAssemblyErrors.Add("globalEdits.maxReplyChars 需要整数");
+                    }
+                    else if (fl == "cooldownseconds")
+                    {
+                        int? v = ParseObjInt(val);
+                        if (v.HasValue) patch.CooldownSeconds = Math.Max(3, Math.Min(60, v.Value));
+                        else prop.EditAssemblyErrors.Add("globalEdits.cooldownSeconds 需要整数");
+                    }
+                    else if (fl == "maxcontextmessages")
+                    {
+                        int? v = ParseObjInt(val);
+                        if (v.HasValue) patch.MaxContextMessages = Math.Max(4, Math.Min(20, v.Value));
+                        else prop.EditAssemblyErrors.Add("globalEdits.maxContextMessages 需要整数");
+                    }
+                    else if (fl == "suppressingroupunlessmentioned")
+                    {
+                        bool? b = ParseObjBool(val);
+                        if (b.HasValue) patch.SuppressInGroupUnlessMentioned = b.Value;
+                        else prop.EditAssemblyErrors.Add("globalEdits.suppressInGroupUnlessMentioned 需要布尔值");
+                    }
+                    else if (fl == "quietmodeenabled")
+                    {
+                        bool? b = ParseObjBool(val);
+                        if (b.HasValue) patch.QuietModeEnabled = b.Value;
+                        else prop.EditAssemblyErrors.Add("globalEdits.quietModeEnabled 需要布尔值");
+                    }
+                    else if (fl == "quietafterdismisses")
+                    {
+                        int? v = ParseObjInt(val);
+                        if (v.HasValue) patch.QuietAfterDismisses = Math.Max(1, Math.Min(5, v.Value));
+                        else prop.EditAssemblyErrors.Add("globalEdits.quietAfterDismisses 需要整数");
+                    }
+                    else if (fl == "quietafterignores")
+                    {
+                        int? v = ParseObjInt(val);
+                        if (v.HasValue) patch.QuietAfterIgnores = Math.Max(2, Math.Min(10, v.Value));
+                        else prop.EditAssemblyErrors.Add("globalEdits.quietAfterIgnores 需要整数");
+                    }
+                    else if (fl == "tonedirectives")
+                    {
+                        var ls = ParseObjStrList(val);
+                        if (ls.Count == 0) prop.EditAssemblyErrors.Add("globalEdits.toneDirectives 不能传入空列表");
+                        else patch.ToneDirectives = ls;
+                    }
+                    else if (fl == "avoidphrases")
+                    {
+                        var ls = ParseObjStrList(val);
+                        if (ls.Count == 0) prop.EditAssemblyErrors.Add("globalEdits.avoidPhrases 不能传入空列表");
+                        else patch.AvoidPhrases = ls;
+                    }
+                    else if (fl == "intentpresets")
+                    {
+                        var ls = ParseObjStrList(val);
+                        if (ls.Count == 0) prop.EditAssemblyErrors.Add("globalEdits.intentPresets 不能传入空列表");
+                        else patch.IntentPresets = ls;
+                    }
+                    else if (fl == "extrastylesamples")
+                    {
+                        var ls = ParseObjStrList(val);
+                        if (ls.Count == 0) prop.EditAssemblyErrors.Add("globalEdits.extraStyleSamples 不能传入空列表");
+                        else patch.ExtraStyleSamples = ls;
+                    }
+                    else if (fl == "reactionenabled")
+                    {
+                        bool? b = ParseObjBool(val);
+                        if (b.HasValue) patch.ReactionEnabled = b.Value;
+                        else prop.EditAssemblyErrors.Add("globalEdits.reactionEnabled 需要布尔值");
+                    }
+                    else if (fl == "alwaysshowreactions")
+                    {
+                        bool? b = ParseObjBool(val);
+                        if (b.HasValue) patch.AlwaysShowReactions = b.Value;
+                        else prop.EditAssemblyErrors.Add("globalEdits.alwaysShowReactions 需要布尔值");
+                    }
+                    else if (fl == "reactionsensitivity")
+                    {
+                        string sv = StrategyPolicy.NormalizeSensitivity(Convert.ToString(val), "");
+                        if (sv.Length > 0) patch.ReactionSensitivity = sv;
+                        else prop.EditAssemblyErrors.Add("globalEdits.reactionSensitivity 仅支持 conservative/balanced/proactive");
+                    }
+                    else if (fl == "maxreactions")
+                    {
+                        int? v = ParseObjInt(val);
+                        if (v.HasValue) patch.MaxReactions = Math.Max(1, Math.Min(3, v.Value));
+                        else prop.EditAssemblyErrors.Add("globalEdits.maxReactions 需要 1..3 整数");
+                    }
+                    else if (fl == "preferredreactionemojis")
+                    {
+                        var ls = StrategyPolicy.CleanEmojiList(ParseObjStrList(val), 12);
+                        if (ls.Count == 0) prop.EditAssemblyErrors.Add("globalEdits.preferredReactionEmojis 不含合法飞书表情码");
+                        else patch.PreferredReactionEmojis = ls;
+                    }
+                    else if (fl == "reactiontriggerhints")
+                    {
+                        var ls = ParseObjStrList(val);
+                        if (ls.Count == 0) prop.EditAssemblyErrors.Add("globalEdits.reactionTriggerHints 不能传入空列表");
+                        else patch.ReactionTriggerHints = ls;
+                    }
+                    else
+                    {
+                        prop.EditAssemblyErrors.Add("不支持的 globalEdits 字段：" + field);
+                    }
+                }
+            }
+
+            var chatArr = propDict.ContainsKey("chatEdits") ? propDict["chatEdits"] as object[] : null;
+            if (chatArr != null)
+            {
+                foreach (var itemObj in chatArr)
+                {
+                    var ed = itemObj as Dictionary<string, object>;
+                    if (ed == null) continue;
+                    string chatName = GetStr(ed, "chatName");
+                    string field = GetStr(ed, "field");
+                    string reason = GetStr(ed, "reason");
+                    object val = ed.ContainsKey("value") ? ed["value"] : null;
+                    if (string.IsNullOrEmpty(chatName) || string.IsNullOrEmpty(field))
+                    {
+                        prop.EditAssemblyErrors.Add("chatEdits 存在缺少 chatName 或 field 的项");
+                        continue;
+                    }
+                    anyEdit = true;
+                    prop.Changes.Add(new PolicyChange { Field = "perChatOverrides", ChatName = chatName, ChatField = field, Reason = reason });
+
+                    var ov = patch.PerChatOverrides.FirstOrDefault(x => string.Equals(x.ChatName, chatName, StringComparison.OrdinalIgnoreCase));
+                    if (ov == null)
+                    {
+                        ov = new ChatPolicyOverride { ChatName = chatName };
+                        patch.PerChatOverrides.Add(ov);
+                    }
+
+                    string fl = field.ToLowerInvariant();
+                    if (fl == "maxreplychars")
+                    {
+                        int? v = ParseObjInt(val);
+                        if (v.HasValue) ov.MaxReplyChars = Math.Max(8, Math.Min(35, v.Value));
+                        else prop.EditAssemblyErrors.Add("chatEdits[" + chatName + "].maxReplyChars 需要整数");
+                    }
+                    else if (fl == "maxcontextmessages")
+                    {
+                        int? v = ParseObjInt(val);
+                        if (v.HasValue) ov.MaxContextMessages = Math.Max(4, Math.Min(20, v.Value));
+                        else prop.EditAssemblyErrors.Add("chatEdits[" + chatName + "].maxContextMessages 需要整数");
+                    }
+                    else if (fl == "suppressunlessmentioned")
+                    {
+                        bool? b = ParseObjBool(val);
+                        if (b.HasValue) ov.SuppressUnlessMentioned = b.Value;
+                        else prop.EditAssemblyErrors.Add("chatEdits[" + chatName + "].suppressUnlessMentioned 需要布尔值");
+                    }
+                    else if (fl == "quietmodeenabled")
+                    {
+                        bool? b = ParseObjBool(val);
+                        if (b.HasValue) ov.QuietModeEnabled = b.Value;
+                        else prop.EditAssemblyErrors.Add("chatEdits[" + chatName + "].quietModeEnabled 需要布尔值");
+                    }
+                    else if (fl == "tonenote")
+                    {
+                        string tn = (Convert.ToString(val) ?? "").Trim();
+                        if (tn.Length > 0) ov.ToneNote = tn;
+                        else prop.EditAssemblyErrors.Add("chatEdits[" + chatName + "].toneNote 不能为空");
+                    }
+                    else if (fl == "reactionsensitivity")
+                    {
+                        string sv = StrategyPolicy.NormalizeSensitivity(Convert.ToString(val), "");
+                        if (sv.Length > 0) ov.ReactionSensitivity = sv;
+                        else prop.EditAssemblyErrors.Add("chatEdits[" + chatName + "].reactionSensitivity 非法");
+                    }
+                    else if (fl == "extraavoidphrases")
+                    {
+                        var ls = ParseObjStrList(val);
+                        if (ls.Count == 0) prop.EditAssemblyErrors.Add("chatEdits[" + chatName + "].extraAvoidPhrases 不能传入空列表");
+                        else ov.ExtraAvoidPhrases = ls;
+                    }
+                    else if (fl == "preferredemojis")
+                    {
+                        var ls = StrategyPolicy.CleanEmojiList(ParseObjStrList(val), 8);
+                        if (ls.Count == 0) prop.EditAssemblyErrors.Add("chatEdits[" + chatName + "].preferredEmojis 不含合法表情码");
+                        else ov.PreferredEmojis = ls;
+                    }
+                    else
+                    {
+                        prop.EditAssemblyErrors.Add("不支持的 chatEdits 字段：" + field);
+                    }
+                }
+            }
+
+            if (anyEdit) prop.Patch = patch;
+        }
+
+        private static void ParseLegacyPatch(Dictionary<string, object> propDict, PolicyProposal prop)
+        {
+            var patchDict = propDict.ContainsKey("patch") ? propDict["patch"] as Dictionary<string, object> : null;
+            if (patchDict == null) return;
+            var patch = new PolicyPatch
+            {
+                MaxReplyChars = GetNullableInt(patchDict, "maxReplyChars"),
+                CooldownSeconds = GetNullableInt(patchDict, "cooldownSeconds"),
+                MaxContextMessages = GetNullableInt(patchDict, "maxContextMessages"),
+                SuppressInGroupUnlessMentioned = GetNullableBool(patchDict, "suppressInGroupUnlessMentioned"),
+                QuietModeEnabled = GetNullableBool(patchDict, "quietModeEnabled"),
+                QuietAfterDismisses = GetNullableInt(patchDict, "quietAfterDismisses"),
+                QuietAfterIgnores = GetNullableInt(patchDict, "quietAfterIgnores"),
+                ToneDirectives = GetStrList(patchDict, "toneDirectives"),
+                AvoidPhrases = GetStrList(patchDict, "avoidPhrases"),
+                IntentPresets = GetStrList(patchDict, "intentPresets"),
+                ExtraStyleSamples = GetStrList(patchDict, "extraStyleSamples"),
+                ReactionEnabled = GetNullableBool(patchDict, "reactionEnabled"),
+                AlwaysShowReactions = GetNullableBool(patchDict, "alwaysShowReactions"),
+                ReactionSensitivity = GetStr(patchDict, "reactionSensitivity"),
+                MaxReactions = GetNullableInt(patchDict, "maxReactions"),
+                PreferredReactionEmojis = GetStrList(patchDict, "preferredReactionEmojis"),
+                ReactionTriggerHints = GetStrList(patchDict, "reactionTriggerHints"),
+                PerChatOverrides = new List<ChatPolicyOverride>()
+            };
+            if (patch.MaxReplyChars.HasValue)
+                patch.MaxReplyChars = Math.Max(8, Math.Min(35, patch.MaxReplyChars.Value));
+
+            var ovArr = patchDict.ContainsKey("perChatOverrides") ? patchDict["perChatOverrides"] as object[] : null;
+            if (ovArr != null)
+            {
+                foreach (var ovObj in ovArr)
+                {
+                    var od = ovObj as Dictionary<string, object>;
+                    if (od == null) continue;
+                    string cn = GetStr(od, "chatName");
+                    if (string.IsNullOrEmpty(cn)) continue;
+                    var ov = new ChatPolicyOverride
+                    {
+                        ChatName = cn,
+                        MaxReplyChars = GetNullableInt(od, "maxReplyChars"),
+                        SuppressUnlessMentioned = GetNullableBool(od, "suppressUnlessMentioned"),
+                        QuietModeEnabled = GetNullableBool(od, "quietModeEnabled"),
+                        MaxContextMessages = GetNullableInt(od, "maxContextMessages"),
+                        ToneNote = GetStr(od, "toneNote"),
+                        ReactionSensitivity = GetStr(od, "reactionSensitivity"),
+                        ExtraAvoidPhrases = GetStrList(od, "extraAvoidPhrases"),
+                        PreferredEmojis = GetStrList(od, "preferredEmojis")
+                    };
+                    if (ov.MaxReplyChars.HasValue)
+                        ov.MaxReplyChars = Math.Max(8, Math.Min(35, ov.MaxReplyChars.Value));
+                    patch.PerChatOverrides.Add(ov);
+                }
+            }
+            prop.Patch = patch;
+        }
+
+        private static int? ParseObjInt(object val)
+        {
+            if (val == null) return null;
+            int iv;
+            if (int.TryParse(val.ToString(), out iv)) return iv;
+            double dv;
+            if (double.TryParse(val.ToString(), out dv)) return (int)Math.Round(dv);
+            return null;
+        }
+
+        private static bool? ParseObjBool(object val)
+        {
+            if (val == null) return null;
+            if (val is bool) return (bool)val;
+            bool b;
+            return bool.TryParse(val.ToString(), out b) ? (bool?)b : null;
+        }
+
+        private static List<string> ParseObjStrList(object val)
+        {
+            var res = new List<string>();
+            var arr = val as object[];
+            if (arr == null) return res;
+            foreach (var x in arr)
+            {
+                if (x == null) continue;
+                string t = x.ToString().Trim();
+                if (t.Length > 0) res.Add(t);
+            }
+            return res;
         }
 
         private static string ExtractJsonObject(string raw)
@@ -707,32 +1392,19 @@ namespace LarkPredictWin
         private static int? GetNullableInt(Dictionary<string, object> d, string k)
         {
             if (d == null || !d.ContainsKey(k) || d[k] == null) return null;
-            int v;
-            if (int.TryParse(d[k].ToString(), out v)) return v;
-            double dv;
-            if (double.TryParse(d[k].ToString(), out dv)) return (int)Math.Round(dv);
-            return null;
+            return ParseObjInt(d[k]);
         }
 
         private static bool? GetNullableBool(Dictionary<string, object> d, string k)
         {
             if (d == null || !d.ContainsKey(k) || d[k] == null) return null;
-            if (d[k] is bool) return (bool)d[k];
-            bool b;
-            return bool.TryParse(d[k].ToString(), out b) ? (bool?)b : null;
+            return ParseObjBool(d[k]);
         }
 
         private static List<string> GetStrList(Dictionary<string, object> d, string k)
         {
-            var res = new List<string>();
-            if (d == null || !d.ContainsKey(k) || !(d[k] is object[])) return res;
-            foreach (var x in (object[])d[k])
-            {
-                if (x == null) continue;
-                string t = x.ToString().Trim();
-                if (t.Length > 0) res.Add(t);
-            }
-            return res;
+            if (d == null || !d.ContainsKey(k)) return new List<string>();
+            return ParseObjStrList(d[k]);
         }
 
         private static string ClipErr(string s)
@@ -756,6 +1428,7 @@ namespace LarkPredictWin
         private sealed class Entry
         {
             public List<ReplySuggestion> Suggestions;
+            public List<ReactionSuggestion> Reactions;
             public bool UsedVisual;
             public DateTime StoredAt;
         }
@@ -774,7 +1447,14 @@ namespace LarkPredictWin
 
         public bool TryGet(string key, out List<ReplySuggestion> suggestions, out bool usedVisual)
         {
+            List<ReactionSuggestion> ignored;
+            return TryGet(key, out suggestions, out ignored, out usedVisual);
+        }
+
+        public bool TryGet(string key, out List<ReplySuggestion> suggestions, out List<ReactionSuggestion> reactions, out bool usedVisual)
+        {
             suggestions = null;
+            reactions = null;
             usedVisual = false;
             if (string.IsNullOrEmpty(key)) return false;
             lock (_lock)
@@ -788,25 +1468,61 @@ namespace LarkPredictWin
                     return false;
                 }
                 suggestions = e.Suggestions;
+                reactions = e.Reactions;
                 usedVisual = e.UsedVisual;
-                return true;
+                return (suggestions != null && suggestions.Count > 0) || (reactions != null && reactions.Count > 0);
             }
         }
 
         public void Set(string key, List<ReplySuggestion> suggestions, bool usedVisual)
         {
+            UpdateSuggestions(key, suggestions, usedVisual);
+        }
+
+        public void UpdateSuggestions(string key, List<ReplySuggestion> suggestions, bool usedVisual)
+        {
             if (string.IsNullOrEmpty(key) || suggestions == null || suggestions.Count == 0) return;
             lock (_lock)
             {
-                _order.Remove(key);
-                _order.AddFirst(key);
-                _map[key] = new Entry { Suggestions = suggestions, UsedVisual = usedVisual, StoredAt = DateTime.UtcNow };
-                while (_order.Count > _capacity)
+                Entry e;
+                if (!_map.TryGetValue(key, out e))
                 {
-                    var last = _order.Last.Value;
-                    _order.RemoveLast();
-                    _map.Remove(last);
+                    e = new Entry();
+                    _map[key] = e;
                 }
+                e.Suggestions = suggestions;
+                e.UsedVisual = usedVisual;
+                e.StoredAt = DateTime.UtcNow;
+                TouchLocked(key);
+            }
+        }
+
+        public void UpdateReactions(string key, List<ReactionSuggestion> reactions)
+        {
+            if (string.IsNullOrEmpty(key) || reactions == null) return;
+            lock (_lock)
+            {
+                Entry e;
+                if (!_map.TryGetValue(key, out e))
+                {
+                    e = new Entry();
+                    _map[key] = e;
+                }
+                e.Reactions = reactions;
+                e.StoredAt = DateTime.UtcNow;
+                TouchLocked(key);
+            }
+        }
+
+        private void TouchLocked(string key)
+        {
+            _order.Remove(key);
+            _order.AddFirst(key);
+            while (_order.Count > _capacity)
+            {
+                var last = _order.Last.Value;
+                _order.RemoveLast();
+                _map.Remove(last);
             }
         }
 

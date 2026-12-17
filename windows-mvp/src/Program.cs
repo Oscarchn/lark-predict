@@ -227,11 +227,17 @@ namespace LarkPredictWin
                 if (!cfg.IsSelfSender("Alex Chen (陈林)") || !cfg.IsSelfSender("陈林") || cfg.IsSelfSender("李四"))
                     throw new Exception("Self sender check failed");
 
-                // 4. ReplyScopeClassifier (long-form isolation & hit/miss classification)
+                // 4. ReplyScopeClassifier (Mac-aligned: selected_unverified, <0.35 short_miss, reaction_hit, long-form isolation)
                 if (ReplyScopeClassifier.Classify("好的我马上看", "好的，我马上看", false) != "exact_hit")
                     throw new Exception("Classifier exact_hit failed");
-                if (ReplyScopeClassifier.Classify("好的我马上看", "收到晚点看", false) != "edited_hit")
+                if (ReplyScopeClassifier.Classify("好的我马上看", "好的我待会看", false) != "edited_hit")
                     throw new Exception("Classifier edited_hit failed");
+                if (ReplyScopeClassifier.Classify("好的我马上看", "明天再说吧", false) != "short_miss")
+                    throw new Exception("Classifier low-sim <0.35 short_miss failed");
+                if (ReplyScopeClassifier.Classify("好的我马上看", "", false) != "selected_unverified")
+                    throw new Exception("Classifier selected_unverified failed");
+                if (ReplyScopeClassifier.Classify("", "", false, "OK", false) != "reaction_hit")
+                    throw new Exception("Classifier reaction_hit failed");
                 if (ReplyScopeClassifier.Classify("", "收到明天上午发你", false) != "short_miss")
                     throw new Exception("Classifier short_miss failed");
                 string essay = "这是一段超过四十个字的详细业务说明，包含多步背景分析、数据口径确认以及后续排期同步细节，用来测试小作文隔离桶是否生效。";
@@ -240,11 +246,87 @@ namespace LarkPredictWin
                 if (ReplyScopeClassifier.Classify("好的", essay, false) != "assisted_seed")
                     throw new Exception("Classifier assisted_seed failed");
 
-                // 5. StrategyPolicy hard guardrail clamp (maxReplyChars <= 35) & Evolution JSON parser
-                string evoRaw = "{\"overallDiagnosis\":\"测试诊断\",\"keyFindings\":[\"发现1\"],\"policyProposal\":{\"shouldUpdate\":true,\"rationale\":\"缩短回复\",\"expectedLift\":\"+10%\",\"confidence\":\"high\",\"patch\":{\"maxReplyChars\":80,\"toneDirectives\":[\"更简短\"]}}}";
+                // 5. StrategyPolicy hard guardrail clamp (maxReplyChars <= 35) + atomic edit proposal validation + empty-list guard
+                string evoRaw = "{\"overallDiagnosis\":\"测试诊断\",\"keyFindings\":[\"发现1\"],\"policyProposal\":{\"shouldUpdate\":true,\"rationale\":\"缩短回复\",\"expectedLift\":\"+10%\",\"confidence\":\"high\",\"globalEdits\":[{\"field\":\"maxReplyChars\",\"value\":80,\"reason\":\"测试上限钳位\"},{\"field\":\"cooldownSeconds\",\"value\":12,\"reason\":\"减少高频打扰\"}],\"chatEdits\":[{\"chatName\":\"项目群\",\"field\":\"toneNote\",\"value\":\"简短推进\",\"reason\":\"群内回复普遍简短\"}]}}";
                 var evoRec = LlmClient.ParseEvolutionJson(evoRaw, "test-expert", 120, 10, 1);
                 if (evoRec.Proposal == null || evoRec.Proposal.Patch == null || evoRec.Proposal.Patch.MaxReplyChars != 35)
                     throw new Exception("Evolution clamp guardrail <=35 failed");
+                var basePol = new StrategyPolicy();
+                var validRev = StrategyProposalValidator.Validate(evoRec.Proposal, basePol, false);
+                if (!validRev.Valid || validRev.Differences.Count < 2)
+                    throw new Exception("Atomic proposal validator rejected valid proposal: " + string.Join("; ", validRev.Errors));
+                string emptyListEvo = "{\"overallDiagnosis\":\"误删测试\",\"policyProposal\":{\"shouldUpdate\":true,\"rationale\":\"清空列表\",\"globalEdits\":[{\"field\":\"avoidPhrases\",\"value\":[],\"reason\":\"尝试清空\"}]}}";
+                var emptyRec = LlmClient.ParseEvolutionJson(emptyListEvo, "test-expert", 50, 10, 1);
+                var emptyRev = StrategyProposalValidator.Validate(emptyRec.Proposal, basePol, false);
+                if (emptyRev.Valid || emptyRev.Errors.Count == 0)
+                    throw new Exception("Empty-list guardrail failed to reject empty avoidPhrases");
+
+                // 5b. 182/42/28 Feishu Reaction Catalog & group/P2P split + DualTrackOverlayState + Reaction/Continuation parsers
+                if (FeishuReactionCatalog.OfficialSpecs.Length != 182 || FeishuReactionCatalog.CuratedSpecs.Length != 42 || FeishuReactionCatalog.WorkCuratedSpecs.Length != 28)
+                    throw new Exception("Reaction catalog size mismatch: " + FeishuReactionCatalog.OfficialSpecs.Length + "/" + FeishuReactionCatalog.CuratedSpecs.Length + "/" + FeishuReactionCatalog.WorkCuratedSpecs.Length);
+                if (FeishuReactionCatalog.Normalize("SaluteFace") != "SALUTE")
+                    throw new Exception("Reaction alias SaluteFace -> SALUTE failed");
+                var groupPool = FeishuReactionCatalog.BuildCandidatePool("group", null, null, null);
+                var p2pPool = FeishuReactionCatalog.BuildCandidatePool("p2p", null, null, null);
+                if (groupPool.Any(x => x.EmojiType == "HUSKY") || !p2pPool.Any(x => x.EmojiType == "HUSKY"))
+                    throw new Exception("Reaction group vs p2p pool split failed");
+                var rxParsed = LlmClient.ParseReactionsJson("{\"reactions\":[{\"emojiType\":\"HUSKY\",\"label\":\"二哈\"},{\"emojiType\":\"OK\",\"label\":\"收到\"}]}");
+                var rxFinalGroup = FeishuReactionCatalog.FinalizeReactions(rxParsed, "group", new List<MessageReactionSummary> { new MessageReactionSummary { EmojiType = "OK", Count = 1, IncludesSelf = true } }, basePol.ResolveForChat("工作群"));
+                if (rxFinalGroup.Any(x => x.EmojiType == "HUSKY") || rxFinalGroup.Any(x => x.EmojiType == "OK"))
+                    throw new Exception("FinalizeReactions failed to block casual in group or self-reacted emoji");
+                var dtState = new DualTrackOverlayState { TextStatus = TextTrackStatus.Failed, ReactionStatus = ReactionTrackStatus.Ready, Reactions = rxFinalGroup };
+                if (!dtState.ShouldBeVisible || !dtState.HasReactions || dtState.HasText)
+                    throw new Exception("DualTrackOverlayState independent survival check failed");
+                string contParsed = LlmClient.ParseContinuationJson("{\"continuation\":\"明天下午三点我来同步下\"}", "明天下午");
+                if (contParsed != "三点我来同步下")
+                    throw new Exception("Continuation overlap stripping failed: " + contParsed);
+
+                // 5c. ImpressionGate + ChatQuietTracker + EvolutionGate + LarkCli auth parser
+                var iGate = new ImpressionGate();
+                string ik = ImpressionGate.MakeKey("chatA", "msg1");
+                iGate.Shown(ik, false);
+                iGate.Shown(ik, false);
+                if (iGate.Rejection(ik, false) != GateReason.MessageCap || iGate.Rejection(ik, true) != null)
+                    throw new Exception("ImpressionGate cap/manual bypass failed");
+                iGate.Dismiss(ik);
+                if (iGate.Rejection(ik, false) != GateReason.DismissedMessage)
+                    throw new Exception("ImpressionGate dismiss memory failed");
+
+                var qTracker = new ChatQuietTracker();
+                var effPol = basePol.ResolveForChat("热闹群");
+                string ik1 = ImpressionGate.MakeKey("热闹群", "m1");
+                string ik2 = ImpressionGate.MakeKey("热闹群", "m2");
+                qTracker.Shown(ik1, "热闹群", "热闹群", "group", effPol);
+                qTracker.Record(ChatQuietTracker.Interaction.Dismissed, ik1, "热闹群", "热闹群", effPol);
+                qTracker.Shown(ik2, "热闹群", "热闹群", "group", effPol);
+                qTracker.Record(ChatQuietTracker.Interaction.Dismissed, ik2, "热闹群", "热闹群", effPol);
+                if (!qTracker.IsQuiet("k3", "热闹群", "热闹群", "group", effPol, false, false))
+                    throw new Exception("ChatQuietTracker failed to quiet group after 2 dismisses");
+                if (qTracker.IsQuiet("k3", "热闹群", "热闹群", "group", effPol, true, false))
+                    throw new Exception("ChatQuietTracker failed to wake on mention");
+                if (qTracker.IsQuiet("k3", "私聊", "私聊", "p2p", effPol, false, false))
+                    throw new Exception("ChatQuietTracker must never quiet P2P");
+
+                var evoRowReady = new VersionScoreRow { Version = 2, Impressions = 25, InScope = 20, Evaluable = true };
+                var evoRowSmall = new VersionScoreRow { Version = 2, Impressions = 12, InScope = 5, Evaluable = false };
+                DateTime nowUtc = DateTime.UtcNow;
+                if (!EvolutionGate.CanAutoRun(evoRowReady, nowUtc.AddHours(-1), false, null, nowUtc))
+                    throw new Exception("EvolutionGate should allow evaluable version");
+                if (EvolutionGate.CanAutoRun(evoRowReady, nowUtc.AddHours(-1), true, null, nowUtc))
+                    throw new Exception("EvolutionGate should block when pending proposal exists");
+                if (EvolutionGate.CanAutoRun(evoRowReady, nowUtc.AddHours(-1), false, nowUtc.AddHours(-5), nowUtc))
+                    throw new Exception("EvolutionGate should block within 20h cooldown");
+                if (!EvolutionGate.CanAutoRun(evoRowSmall, nowUtc.AddDays(-8), false, null, nowUtc))
+                    throw new Exception("EvolutionGate should allow >=7d && >=10 impressions");
+
+                var cliStatusOk = new LarkCliEnvStatus { Installed = true };
+                LarkCliClient.ParseAuthStatusJson("{\"ok\":true,\"data\":{\"identities\":{\"user\":{\"status\":\"logged_in\",\"userName\":\"测试用户\",\"openId\":\"ou_123\"}}}}", "", 0, cliStatusOk);
+                if (!cliStatusOk.UserLoggedIn || cliStatusOk.UserOpenId != "ou_123")
+                    throw new Exception("LarkCli auth status parser (logged_in) failed");
+                var cliStatusUninit = new LarkCliEnvStatus { Installed = true };
+                LarkCliClient.ParseAuthStatusJson("{\"ok\":false,\"error\":{\"message\":\"please run lark-cli config init\"}}", "", 1, cliStatusUninit);
+                if (cliStatusUninit.UserLoggedIn || cliStatusUninit.ConfigInitialized)
+                    throw new Exception("LarkCli auth status parser (uninitialized) failed");
 
                 // 6. Bubble color classifier test (dark mode & light mode)
                 using (var testBmp = new Bitmap(200, 120))
@@ -277,10 +359,15 @@ namespace LarkPredictWin
                 }
                 if (!iconLoaded) throw new Exception("Embedded Bear icon resource failed to load");
 
-                var probeOnboarding = new OnboardingWindow(freshCfg, new LlmClient(), () => "", null);
+                var testCli = new LarkCliClient();
+                var probeOnboarding = new OnboardingWindow(freshCfg, new LlmClient(), testCli, () => "", null);
                 bool onboardingUiOk = probeOnboarding != null && probeOnboarding.Title == "LarkPredict";
                 probeOnboarding.Close();
                 if (!onboardingUiOk) throw new Exception("OnboardingWindow instantiation failed");
+                var probeSetup = new SetupWindow(freshCfg, new LlmClient(), testCli, () => "", () => "", null, null, null);
+                bool setupUiOk = probeSetup != null && probeSetup.Title == "LarkPredict · 设置";
+                probeSetup.Close();
+                if (!setupUiOk) throw new Exception("SetupWindow instantiation failed");
 
                 // 9. Live UIA reader + bubble speaker classification check
                 var reader = new FeishuUiaReader();
@@ -316,7 +403,7 @@ namespace LarkPredictWin
 
                 string report = "SELF_TEST_OK version=" + AppMeta.Version
                     + " flavor=" + AppMeta.BuildFlavor.Replace(" ", "_")
-                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true autoSendGuard=true uia=" + liveInfo;
+                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true autoSendGuard=true uia=" + liveInfo;
                 File.WriteAllText(Path.Combine(AppPaths.DataDir, "self-test.txt"), report, System.Text.Encoding.UTF8);
                 AppLog.Info(report);
                 return 0;
@@ -339,8 +426,11 @@ namespace LarkPredictWin
         private readonly Dispatcher _ui;
         private readonly EventWaitHandle _wakeEvent;
         private readonly LlmClient _llm = new LlmClient();
+        private readonly LarkCliClient _larkCli = new LarkCliClient();
         private readonly PredictionMemoryCache _cache = new PredictionMemoryCache(64, 30);
         private readonly TelemetryStore _telemetry = new TelemetryStore();
+        private readonly ImpressionGate _impressionGate = new ImpressionGate();
+        private readonly ChatQuietTracker _quietTracker = new ChatQuietTracker();
         private readonly OverlayWindow _overlay;
         private readonly ChatBadgeWindow _badge;
         private readonly GlobalInputHook _hook;
@@ -359,17 +449,43 @@ namespace LarkPredictWin
         private volatile bool _running;
         private readonly AutoResetEvent _clickWake = new AutoResetEvent(false);
         private DispatcherTimer _reconcileTimer;
+        private DispatcherTimer _typingPauseTimer;
+        private DispatcherTimer _reactionFeedbackTimer;
 
         private FeishuChatSnapshot _latestSnap;
+        private DualTrackOverlayState _dualTrack = new DualTrackOverlayState();
+        private LarkCliResolvedContext _activeLarkCtx;
         private List<ReplySuggestion> _currentSuggestions = new List<ReplySuggestion>();
         private bool _lastUsedVisual;
         private bool _lastIsMock;
         private string _lastChatName = "";
         private string _lastTriggeredFingerprint = "";
+        private string _activeImpressionKey = "";
+        private string _activeConversationKey = "";
+        private string _activeChatKey = "";
+        private string _activeChatType = "group";
+        private EffectiveChatPolicy _activeEffPolicy;
         private readonly HashSet<string> _dismissedFingerprints = new HashSet<string>();
+        private readonly Dictionary<string, DateTime> _chatLastShownUtc = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         private int _generation;
-        private CancellationTokenSource _predCts;
+        private CancellationTokenSource _textCts;
+        private CancellationTokenSource _reactionCts;
+        private CancellationTokenSource _ctxCts;
         private bool _lastFrontmost;
+
+        // Tab typing continuation state (strictly paste-only, NEVER auto-sends)
+        private int _continuationGeneration;
+        private CancellationTokenSource _continuationCts;
+        private string _activeContinuationSuffix = "";
+        private string _activeContinuationDraft = "";
+        private string _activeContinuationChat = "";
+
+        // Reaction 3s undo state
+        private string _lastAppliedReactionMsgId = "";
+        private string _lastAppliedReactionId = "";
+        private string _lastAppliedReactionGlyph = "";
+        private string _lastAppliedReactionEventId = "";
+        private bool _isShowingReactionFeedback;
 
         // Instant send reconciliation state
         private string _pendingEventId = "";
@@ -415,6 +531,9 @@ namespace LarkPredictWin
         private void WireEvents()
         {
             _overlay.OnSelectSuggestion += (idx, shift) => AdoptSuggestion(idx, shift);
+            _overlay.OnSelectReaction += AdoptReaction;
+            _overlay.OnUndoReaction += UndoLastReaction;
+            _overlay.OnAcceptContinuation += suffix => AcceptContinuation();
             _overlay.OnRefreshClicked += () => TriggerPrediction(true);
             _overlay.OnDismissClicked += DismissCurrent;
             _overlay.OnOpenSetupClicked += OpenSetupWindow;
@@ -425,10 +544,12 @@ namespace LarkPredictWin
             _badge.OnOpenSettingsClicked += OpenSetupWindow;
 
             _hook.OnAdoptIndex += (idx, shift) => AdoptSuggestion(idx, shift);
+            _hook.OnAcceptContinuation += AcceptContinuation;
             _hook.OnDismiss += DismissCurrent;
             _hook.OnManualTrigger += () => TriggerPrediction(true);
             _hook.OnFeishuMouseClick += () => _clickWake.Set();
             _hook.OnFeishuEnterPressed += HandleFeishuEnterPressed;
+            _hook.OnFeishuTypingKey += HandleFeishuTypingKey;
 
             _tray.DoubleClick += (s, e) => _ui.BeginInvoke(new Action(OpenSetupWindow));
         }
@@ -475,14 +596,14 @@ namespace LarkPredictWin
             _uiaThread.SetApartmentState(ApartmentState.STA);
             _uiaThread.Start();
 
-            // Background timer every 30s to finalize expired pending events (>120s) & check auto-evolution trigger
+            // Background timer every 30s to finalize expired pending events (>300s) & check auto-evolution trigger
             _reconcileTimer = new DispatcherTimer(DispatcherPriority.Background, _ui)
             {
                 Interval = TimeSpan.FromSeconds(30)
             };
             _reconcileTimer.Tick += (s, e) =>
             {
-                int finalized = _telemetry.FinalizeExpiredPending(120);
+                int finalized = _telemetry.FinalizeExpiredPending(300);
                 if (finalized > 0)
                 {
                     RefreshEvoWindowIfOpen();
@@ -490,6 +611,42 @@ namespace LarkPredictWin
                 }
             };
             _reconcileTimer.Start();
+
+            // Typing pause timer for Tab inline continuation
+            _typingPauseTimer = new DispatcherTimer(DispatcherPriority.Normal, _ui)
+            {
+                Interval = TimeSpan.FromMilliseconds(Math.Max(200, Math.Min(1500, _cfg.TypingPauseMs)))
+            };
+            _typingPauseTimer.Tick += (s, e) =>
+            {
+                _typingPauseTimer.Stop();
+                TriggerTypingContinuation();
+            };
+
+            // Reaction feedback / 3s undo auto-hide timer
+            _reactionFeedbackTimer = new DispatcherTimer(DispatcherPriority.Normal, _ui)
+            {
+                Interval = TimeSpan.FromMilliseconds(3200)
+            };
+            _reactionFeedbackTimer.Tick += (s, e) =>
+            {
+                _reactionFeedbackTimer.Stop();
+                ClearReactionFeedbackState();
+                if (_isShowingReactionFeedback)
+                {
+                    _isShowingReactionFeedback = false;
+                    _overlay.HideBar();
+                    _hook.IsOverlayVisible = false;
+                    _hook.IsContinuationVisible = false;
+                    _hook.SuggestionCount = 0;
+                }
+            };
+
+            // Warm lark-cli owner identity quietly in background if enabled (never blocks startup)
+            if (_cfg.LarkCliEnabled)
+            {
+                Task.Run(() => _larkCli.DetectEnvironmentAsync(_cfg.LarkCliPath, CancellationToken.None));
+            }
 
             bool hasKey = SecureKeyStore.HasKey(_cfg.ProviderId)
                 || string.Equals(_cfg.ProviderId, "custom", StringComparison.OrdinalIgnoreCase);
@@ -617,9 +774,13 @@ namespace LarkPredictWin
         {
             ClearPendingAutoSend();
             CancelPendingPrediction();
+            CancelTypingContinuation();
+            _isShowingReactionFeedback = false;
+            if (_reactionFeedbackTimer != null) _reactionFeedbackTimer.Stop();
             _overlay.HideBar();
             _badge.HideBadge();
             _hook.IsOverlayVisible = false;
+            _hook.IsContinuationVisible = false;
             _hook.SuggestionCount = 0;
         }
 
@@ -704,18 +865,25 @@ namespace LarkPredictWin
 
         private void HandleFeishuEnterPressed()
         {
-            if (_overlay.IsBarVisible || _predCts != null)
+            CancelTypingContinuation();
+            if (_overlay.IsBarVisible || HasPendingPredictionTasks())
             {
                 CancelPendingPrediction();
                 if (_latestSnap != null) _dismissedFingerprints.Add(_latestSnap.ContentFingerprint);
                 _overlay.HideBar();
                 _hook.IsOverlayVisible = false;
+                _hook.IsContinuationVisible = false;
                 _hook.SuggestionCount = 0;
                 AppLog.Info("Overlay hidden immediately on Feishu Enter send");
             }
 
+            if (!string.IsNullOrEmpty(_activeChatKey))
+            {
+                _quietTracker.Reset(_activeChatKey);
+            }
+
             if (_cfg.EvolutionEnabled && !_cfg.MockMode && !string.IsNullOrEmpty(_pendingEventId)
-                && (DateTime.UtcNow - _pendingEventAt).TotalSeconds <= 120)
+                && (DateTime.UtcNow - _pendingEventAt).TotalSeconds <= 300)
             {
                 _awaitingPostEnterCheck = true;
             }
@@ -824,9 +992,15 @@ namespace LarkPredictWin
                 _lastTriggeredFingerprint = "";
                 _lastNonEmptyDraft = "";
                 _lastNonEmptyDraftChat = "";
+                _activeLarkCtx = null;
+                _isShowingReactionFeedback = false;
+                if (_reactionFeedbackTimer != null) _reactionFeedbackTimer.Stop();
+                ClearReactionFeedbackState();
                 CancelPendingPrediction();
+                CancelTypingContinuation();
                 _overlay.HideBar();
                 _hook.IsOverlayVisible = false;
+                _hook.IsContinuationVisible = false;
                 _hook.SuggestionCount = 0;
                 RebuildTrayMenu();
                 int selfCnt = snap.Messages.Count(m => m.IsSelf);
@@ -850,13 +1024,40 @@ namespace LarkPredictWin
                 {
                     _overlay.HideBar();
                     _hook.IsOverlayVisible = false;
+                    _hook.IsContinuationVisible = false;
+                }
+                return;
+            }
+
+            // If user is currently viewing/using Tab typing continuation or reaction undo feedback, don't clobber it
+            if (_hook.IsContinuationVisible || _isShowingReactionFeedback)
+            {
+                if (_hook.IsContinuationVisible && string.IsNullOrWhiteSpace(snap.DraftText))
+                {
+                    CancelTypingContinuation();
+                    _overlay.HideBar();
+                    _hook.IsOverlayVisible = false;
+                }
+                return;
+            }
+
+            // If user already started typing a draft, hide auto-suggestions so we don't distract
+            if (!string.IsNullOrWhiteSpace(snap.DraftText) && snap.IsInputFocused && !_lastIsMock)
+            {
+                if (_overlay.IsBarVisible || HasPendingPredictionTasks())
+                {
+                    CancelPendingPrediction();
+                    _overlay.HideBar();
+                    _hook.IsOverlayVisible = false;
+                    _hook.SuggestionCount = 0;
                 }
                 return;
             }
 
             if (snap.IsLastMessageFromSelf)
             {
-                if (_overlay.IsBarVisible || _predCts != null)
+                _quietTracker.Reset(snap.ChatName);
+                if (_overlay.IsBarVisible || HasPendingPredictionTasks())
                 {
                     CancelPendingPrediction();
                     _overlay.HideBar();
@@ -874,6 +1075,23 @@ namespace LarkPredictWin
             TriggerPrediction(false);
         }
 
+        private static bool DetectMentionedInSnap(FeishuChatSnapshot snap, AppConfig cfg)
+        {
+            if (snap == null || snap.Messages == null || snap.Messages.Count == 0) return false;
+            string text = snap.Messages[snap.Messages.Count - 1].Text ?? "";
+            if (text.IndexOf("@所有人", StringComparison.Ordinal) >= 0 || text.IndexOf("@All", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+            if (cfg != null)
+            {
+                foreach (var alias in cfg.GetSelfAliases())
+                {
+                    if (alias.Length >= 2 && text.IndexOf("@" + alias, StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+            }
+            return false;
+        }
+
         private void TriggerPrediction(bool isManual)
         {
             var snap = _latestSnap;
@@ -883,8 +1101,67 @@ namespace LarkPredictWin
                 return;
             }
 
-            _dismissedFingerprints.Remove(snap.ContentFingerprint);
-            _lastTriggeredFingerprint = snap.ContentFingerprint;
+            CancelTypingContinuation();
+            _isShowingReactionFeedback = false;
+            if (_reactionFeedbackTimer != null) _reactionFeedbackTimer.Stop();
+
+            var effPolicy = _policy.ResolveForChat(snap.ChatName);
+            string chatKey = snap.ChatName;
+            string convKey = snap.ChatName;
+            string incomingFp = snap.ContentFingerprint ?? "";
+            string impressionKey = ImpressionGate.MakeKey(convKey, incomingFp);
+            bool snapMentioned = DetectMentionedInSnap(snap, _cfg);
+
+            // Unified gating (applied identically to both cache hits & live requests; manual trigger bypasses)
+            if (isManual)
+            {
+                _quietTracker.Reset(chatKey);
+                _dismissedFingerprints.Remove(incomingFp);
+            }
+            else if (!_cfg.MockMode)
+            {
+                var gateReject = _impressionGate.Rejection(impressionKey, false);
+                if (gateReject.HasValue)
+                {
+                    if (gateReject.Value == GateReason.MessageCap)
+                    {
+                        _quietTracker.IsQuiet(impressionKey, convKey, chatKey, _activeChatType, effPolicy, snapMentioned, false, true);
+                    }
+                    _telemetry.RecordGate(effPolicy.PolicyVersion, gateReject.Value);
+                    _lastTriggeredFingerprint = incomingFp;
+                    return;
+                }
+
+                if (_quietTracker.IsQuiet(impressionKey, convKey, chatKey, _activeChatType, effPolicy, snapMentioned, false, false))
+                {
+                    _telemetry.RecordGate(effPolicy.PolicyVersion, GateReason.QuietMode);
+                    _lastTriggeredFingerprint = incomingFp;
+                    return;
+                }
+
+                DateTime lastShown;
+                if (_chatLastShownUtc.TryGetValue(chatKey, out lastShown)
+                    && (DateTime.UtcNow - lastShown).TotalSeconds < effPolicy.CooldownSeconds)
+                {
+                    _telemetry.RecordGate(effPolicy.PolicyVersion, GateReason.Cooldown);
+                    _lastTriggeredFingerprint = incomingFp;
+                    return;
+                }
+
+                if (effPolicy.SuppressUnlessMentioned && !_cfg.LarkCliEnabled && !snapMentioned)
+                {
+                    _telemetry.RecordGate(effPolicy.PolicyVersion, GateReason.GroupMentionGate);
+                    _lastTriggeredFingerprint = incomingFp;
+                    return;
+                }
+            }
+
+            _lastTriggeredFingerprint = incomingFp;
+            _activeImpressionKey = impressionKey;
+            _activeConversationKey = convKey;
+            _activeChatKey = chatKey;
+            _activeChatType = "group";
+            _activeEffPolicy = effPolicy;
 
             if (_cfg.MockMode)
             {
@@ -894,11 +1171,24 @@ namespace LarkPredictWin
                     new ReplySuggestion { Label = "追问", Text = "这个具体口径方便同步下吗？" },
                     new ReplySuggestion { Label = "推进", Text = "明白，我晚点拉大家对齐一下" }
                 };
+                var mockRx = _cfg.IsEmojiReactionsActive
+                    ? new List<ReactionSuggestion> { new ReactionSuggestion("OK", "收到"), new ReactionSuggestion("THUMBSUP", "点赞") }
+                    : new List<ReactionSuggestion>();
+                _dualTrack = new DualTrackOverlayState
+                {
+                    TextStatus = TextTrackStatus.Ready,
+                    Suggestions = mocks,
+                    UsedVisual = false,
+                    IsMock = true,
+                    ReactionStatus = mockRx.Count > 0 ? ReactionTrackStatus.Ready : ReactionTrackStatus.Disabled,
+                    Reactions = mockRx
+                };
                 _currentSuggestions = mocks;
                 _lastUsedVisual = false;
                 _lastIsMock = true;
-                _overlay.ShowSuggestions(mocks, false, true, snap, ShouldUseDarkOverlay(snap), _cfg.AdoptAction == "send");
+                _overlay.ShowDualTrack(_dualTrack, _cfg.Model, snap, ShouldUseDarkOverlay(snap), _cfg.AdoptAction == "send");
                 _hook.IsOverlayVisible = true;
+                _hook.IsContinuationVisible = false;
                 _hook.SuggestionCount = mocks.Count;
                 return;
             }
@@ -911,101 +1201,597 @@ namespace LarkPredictWin
                 {
                     _overlay.ShowNotice("尚未配置 API Key，点击右侧按钮 30 秒完成设置", true, snap, ShouldUseDarkOverlay(snap));
                     _hook.IsOverlayVisible = true;
+                    _hook.IsContinuationVisible = false;
                     _hook.SuggestionCount = 0;
                 }
                 return;
             }
 
-            var effPolicy = _policy.ResolveForChat(snap.ChatName);
-            string cacheKey = string.Format("{0}|{1}|v{2}|{3}", _cfg.ProviderId, _cfg.Model, effPolicy.PolicyVersion, snap.ContentFingerprint);
-            List<ReplySuggestion> cached;
+            bool wantReactions = _cfg.IsEmojiReactionsActive && effPolicy.ReactionEnabled && !snap.IsLastMessageFromSelf;
+            string cacheKey = string.Format("{0}|{1}|{2}|v{3}|{4}|{5}",
+                _cfg.ProviderId, _cfg.Model, wantReactions ? _cfg.EffectiveReactionModel() : "norx",
+                effPolicy.PolicyVersion, _cfg.LarkCliEnabled ? "cli1" : "cli0", incomingFp);
+
+            List<ReplySuggestion> cachedText;
+            List<ReactionSuggestion> cachedRx;
             bool cachedVis;
-            if (!isManual && _cache.TryGet(cacheKey, out cached, out cachedVis))
+            if (!isManual && _cache.TryGet(cacheKey, out cachedText, out cachedRx, out cachedVis))
             {
-                PresentSuggestions(cached, cachedVis, 0, snap, effPolicy.PolicyVersion);
-                AppLog.Info("Prediction cache hit count=" + cached.Count);
-                return;
+                var useRx = wantReactions ? (cachedRx ?? new List<ReactionSuggestion>()) : new List<ReactionSuggestion>();
+                _dualTrack = new DualTrackOverlayState
+                {
+                    TextStatus = (cachedText != null && cachedText.Count > 0) ? TextTrackStatus.Ready : TextTrackStatus.Failed,
+                    Suggestions = cachedText ?? new List<ReplySuggestion>(),
+                    UsedVisual = cachedVis,
+                    IsMock = false,
+                    ReactionStatus = useRx.Count > 0 ? ReactionTrackStatus.Ready : ReactionTrackStatus.Disabled,
+                    Reactions = useRx
+                };
+                _currentSuggestions = _dualTrack.Suggestions;
+                _lastUsedVisual = cachedVis;
+                _lastIsMock = false;
+                if (_dualTrack.ShouldBeVisible)
+                {
+                    _impressionGate.Shown(impressionKey, false);
+                    _quietTracker.Shown(impressionKey, convKey, chatKey, _activeChatType, effPolicy);
+                    _chatLastShownUtc[chatKey] = DateTime.UtcNow;
+                    RenderDualTrackOverlay(snap);
+                    RecordDualTrackTelemetry(snap, effPolicy.PolicyVersion, 0, cachedVis, _dualTrack.Suggestions, _dualTrack.Reactions, _activeLarkCtx, false);
+                    AppLog.Info("Prediction cache hit text=" + _dualTrack.Suggestions.Count + " rx=" + _dualTrack.Reactions.Count);
+                    return;
+                }
             }
 
+            // Launch TWO completely independent concurrent tracks (Track A = Text, Track B = Reactions).
+            // Whichever arrives first renders immediately; neither waits for or cancels the other!
             CancelPendingPrediction();
             int gen = ++_generation;
-            _predCts = new CancellationTokenSource();
-            var ct = _predCts.Token;
+            _textCts = new CancellationTokenSource();
+            _reactionCts = new CancellationTokenSource();
+            _ctxCts = new CancellationTokenSource();
+            var textCt = _textCts.Token;
+            var rxCt = _reactionCts.Token;
+            var ctxCt = _ctxCts.Token;
 
-            _overlay.ShowLoading(_cfg.Model, snap, ShouldUseDarkOverlay(snap));
-            _hook.IsOverlayVisible = true;
-            _hook.SuggestionCount = 0;
+            _dualTrack = new DualTrackOverlayState
+            {
+                TextStatus = TextTrackStatus.Loading,
+                ReactionStatus = wantReactions ? ReactionTrackStatus.Loading : ReactionTrackStatus.Disabled
+            };
+            _currentSuggestions = new List<ReplySuggestion>();
+            _lastIsMock = false;
+
+            RenderDualTrackOverlay(snap);
 
             bool wantVisual = (_cfg.AlwaysAttachScreenshot || (_cfg.VisualFallbackEnabled && snap.HasRecentMedia))
                 && ProviderCatalog.ModelLikelySupportsVision(_cfg.ProviderId, _cfg.Model);
 
+            bool impressionRecorded = false;
+            string currentEventId = "";
+
+            Action<FeishuChatSnapshot, LarkCliResolvedContext, long, bool> ensureImpressionRecorded = (curSnap, lctx, latMs, vis) =>
+            {
+                if (impressionRecorded) return;
+                impressionRecorded = true;
+                string cType = lctx != null && !string.IsNullOrEmpty(lctx.ChatType) ? lctx.ChatType : "group";
+                string realImpKey = (lctx != null && !string.IsNullOrEmpty(lctx.LastMessageId))
+                    ? ImpressionGate.MakeKey(lctx.ChatId + "|" + (lctx.ThreadId ?? ""), lctx.LastMessageId)
+                    : impressionKey;
+                _activeChatType = cType;
+                _activeImpressionKey = realImpKey;
+                _impressionGate.Shown(impressionKey, isManual);
+                if (realImpKey != impressionKey) _impressionGate.Shown(realImpKey, isManual);
+                _quietTracker.Shown(realImpKey, convKey, chatKey, cType, effPolicy);
+                _chatLastShownUtc[chatKey] = DateTime.UtcNow;
+
+                currentEventId = RecordDualTrackTelemetry(curSnap, effPolicy.PolicyVersion, latMs, vis, _dualTrack.Suggestions, _dualTrack.Reactions, lctx, false);
+            };
+
+            // Shared optional lark-cli enrichment task (never throws; silently falls back to UIA8 on error/timeout)
+            Task<LarkCliResolvedContext> ctxTask = _cfg.LarkCliEnabled
+                ? Task.Run(async () =>
+                {
+                    try
+                    {
+                        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(ctxCt))
+                        {
+                            linked.CancelAfter(4500);
+                            return await _larkCli.ResolveContextForSnapshotAsync(snap, _cfg, effPolicy.MaxContextMessages, linked.Token);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Info("LarkCli context enrich skipped (falling back to UIA8): " + ex.Message);
+                        return null;
+                    }
+                })
+                : Task.FromResult<LarkCliResolvedContext>(null);
+
+            // Track A: Text Reply Generation (independent; waits at most 2.2s for optional lark-cli enrichment then falls back to UIA8)
             Task.Run(async () =>
             {
                 try
                 {
-                    byte[] jpeg = wantVisual ? WindowCapture.CaptureChatPaneJpeg(snap) : null;
-                    var res = await _llm.PredictRepliesAsync(_cfg, effPolicy, apiKey, snap, jpeg, ct);
-                    if (ct.IsCancellationRequested) return;
-
-                    var opOk = _ui.BeginInvoke(new Action(() =>
+                    LarkCliResolvedContext lctx = null;
+                    if (_cfg.LarkCliEnabled)
                     {
-                        if (gen != _generation || !_lastFrontmost) return;
-                        if (res.Suggestions == null || res.Suggestions.Count == 0)
+                        var waitDone = await Task.WhenAny(ctxTask, Task.Delay(2200, textCt));
+                        if (waitDone == ctxTask) lctx = await ctxTask;
+                    }
+                    if (textCt.IsCancellationRequested) return;
+
+                    // If lark-cli gave ground-truth that latest message is self or group mention-gated, honor it cleanly
+                    if (lctx != null && !isManual)
+                    {
+                        if (lctx.IsLastMessageFromSelf)
                         {
-                            _overlay.HideBar();
-                            _hook.IsOverlayVisible = false;
+                            PostUi(() =>
+                            {
+                                if (gen != _generation) return;
+                                _quietTracker.Reset(chatKey);
+                                CancelPendingPrediction();
+                                _overlay.HideBar();
+                                _hook.IsOverlayVisible = false;
+                                _hook.SuggestionCount = 0;
+                            });
                             return;
                         }
-                        _cache.Set(cacheKey, res.Suggestions, res.UsedVisual);
-                        PresentSuggestions(res.Suggestions, res.UsedVisual, res.ElapsedMs, _latestSnap ?? snap, effPolicy.PolicyVersion);
-                        AppLog.Info(string.Format("Prediction OK model={0} v={1} ms={2} visual={3} count={4}",
-                            _cfg.Model, effPolicy.PolicyVersion, res.ElapsedMs, res.UsedVisual, res.Suggestions.Count));
-                    }));
-                    if (opOk == null) return;
+                        if (effPolicy.SuppressUnlessMentioned && ChatQuietTracker.IsGroupChatType(lctx.ChatType) && !lctx.IsOwnerMentioned)
+                        {
+                            PostUi(() =>
+                            {
+                                if (gen != _generation) return;
+                                _telemetry.RecordGate(effPolicy.PolicyVersion, GateReason.GroupMentionGate);
+                                CancelPendingPrediction();
+                                _overlay.HideBar();
+                                _hook.IsOverlayVisible = false;
+                                _hook.SuggestionCount = 0;
+                            });
+                            return;
+                        }
+                    }
+
+                    byte[] jpeg = wantVisual ? WindowCapture.CaptureChatPaneJpeg(snap) : null;
+                    var res = await _llm.PredictRepliesAsync(_cfg, effPolicy, apiKey, snap, jpeg, textCt, lctx);
+                    if (textCt.IsCancellationRequested) return;
+
+                    PostUi(() =>
+                    {
+                        if (gen != _generation || !_lastFrontmost) return;
+                        if (lctx != null) _activeLarkCtx = lctx;
+
+                        if (res.Suggestions == null || res.Suggestions.Count == 0)
+                        {
+                            _dualTrack.TextStatus = TextTrackStatus.Failed;
+                            RenderDualTrackOverlay(_latestSnap ?? snap);
+                            return;
+                        }
+
+                        _cache.UpdateSuggestions(cacheKey, res.Suggestions, res.UsedVisual);
+                        _dualTrack.Suggestions = res.Suggestions;
+                        _dualTrack.UsedVisual = res.UsedVisual;
+                        _dualTrack.TextStatus = TextTrackStatus.Ready;
+                        _currentSuggestions = res.Suggestions;
+                        _lastUsedVisual = res.UsedVisual;
+
+                        var curSnap = _latestSnap ?? snap;
+                        RenderDualTrackOverlay(curSnap);
+                        if (!impressionRecorded)
+                        {
+                            ensureImpressionRecorded(curSnap, _activeLarkCtx, res.ElapsedMs, res.UsedVisual);
+                        }
+                        else if (!string.IsNullOrEmpty(currentEventId))
+                        {
+                            _telemetry.UpdateShownSuggestions(currentEventId, res.Suggestions, res.ElapsedMs, res.UsedVisual);
+                        }
+                        AppLog.Info(string.Format("TrackA(Text) OK model={0} v={1} ms={2} visual={3} count={4} cli={5}",
+                            _cfg.Model, effPolicy.PolicyVersion, res.ElapsedMs, res.UsedVisual, res.Suggestions.Count, lctx != null));
+                    });
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
-                    AppLog.Error("Prediction failed: " + ex.Message);
-                    var opErr = _ui.BeginInvoke(new Action(() =>
+                    AppLog.Error("TrackA(Text) failed: " + ex.Message);
+                    PostUi(() =>
                     {
                         if (gen != _generation) return;
-                        if (isManual)
+                        _dualTrack.TextStatus = TextTrackStatus.Failed;
+                        var errSnap = _latestSnap ?? snap;
+                        if (_dualTrack.ShouldBeVisible)
                         {
-                            var errSnap = _latestSnap ?? snap;
+                            // Keep reaction droplets (or loading) alive even if text failed!
+                            RenderDualTrackOverlay(errSnap);
+                        }
+                        else if (isManual)
+                        {
                             _overlay.ShowNotice("预测失败：" + (ex.Message.Length > 42 ? ex.Message.Substring(0, 42) + "…" : ex.Message), true, errSnap, ShouldUseDarkOverlay(errSnap));
                         }
                         else
                         {
                             _overlay.HideBar();
                             _hook.IsOverlayVisible = false;
+                            _hook.SuggestionCount = 0;
                         }
-                    }));
-                    if (opErr == null) return;
+                    });
+                }
+            });
+
+            // Track B: Emoji Reaction Matching (100% independent concurrent track; ONLY runs when lark-cli enabled & resolved om_ messageId)
+            if (wantReactions)
+            {
+                Task.Run(async () =>
+                {
+                    try
+                    {
+                        var lctx = await ctxTask;
+                        if (rxCt.IsCancellationRequested) return;
+
+                        if (lctx == null || lctx.IsLastMessageFromSelf || string.IsNullOrEmpty(lctx.LastMessageId)
+                            || !lctx.LastMessageId.StartsWith("om_", StringComparison.Ordinal))
+                        {
+                            PostUi(() =>
+                            {
+                                if (gen != _generation) return;
+                                _dualTrack.ReactionStatus = ReactionTrackStatus.Failed;
+                                RenderDualTrackOverlay(_latestSnap ?? snap);
+                            });
+                            return;
+                        }
+
+                        var rxRes = await _llm.PredictReactionsAsync(_cfg, effPolicy, apiKey, snap, lctx, rxCt);
+                        if (rxCt.IsCancellationRequested) return;
+
+                        PostUi(() =>
+                        {
+                            if (gen != _generation || !_lastFrontmost) return;
+                            _activeLarkCtx = lctx;
+                            if (rxRes.Reactions == null || rxRes.Reactions.Count == 0)
+                            {
+                                _dualTrack.ReactionStatus = ReactionTrackStatus.Failed;
+                                RenderDualTrackOverlay(_latestSnap ?? snap);
+                                return;
+                            }
+
+                            _cache.UpdateReactions(cacheKey, rxRes.Reactions);
+                            _dualTrack.Reactions = rxRes.Reactions;
+                            _dualTrack.ReactionStatus = ReactionTrackStatus.Ready;
+
+                            var curSnap = _latestSnap ?? snap;
+                            RenderDualTrackOverlay(curSnap);
+                            var rxCodes = rxRes.Reactions.Select(r => r.EmojiType).ToList();
+                            if (!impressionRecorded)
+                            {
+                                ensureImpressionRecorded(curSnap, lctx, rxRes.ElapsedMs, false);
+                            }
+                            else if (!string.IsNullOrEmpty(currentEventId))
+                            {
+                                _telemetry.UpdateShownReactions(currentEventId, rxCodes);
+                            }
+                            AppLog.Info(string.Format("TrackB(Reaction) OK model={0} ms={1} count={2} emojis=[{3}]",
+                                rxRes.ModelUsed, rxRes.ElapsedMs, rxRes.Reactions.Count, string.Join(",", rxCodes)));
+                        });
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex)
+                    {
+                        AppLog.Info("TrackB(Reaction) failed (text unaffected): " + ex.Message);
+                        PostUi(() =>
+                        {
+                            if (gen != _generation) return;
+                            _dualTrack.ReactionStatus = ReactionTrackStatus.Failed;
+                            RenderDualTrackOverlay(_latestSnap ?? snap);
+                        });
+                    }
+                });
+            }
+        }
+
+        private void PostUi(Action action)
+        {
+            if (action == null) return;
+            _ui.BeginInvoke(action);
+        }
+
+        private void RenderDualTrackOverlay(FeishuChatSnapshot snap)
+        {
+            if (snap == null || _dualTrack == null || !_dualTrack.ShouldBeVisible)
+            {
+                _overlay.HideBar();
+                _hook.IsOverlayVisible = false;
+                _hook.IsContinuationVisible = false;
+                _hook.SuggestionCount = 0;
+                return;
+            }
+            _overlay.ShowDualTrack(_dualTrack, _cfg.Model, snap, ShouldUseDarkOverlay(snap), _cfg.AdoptAction == "send");
+            _hook.IsOverlayVisible = true;
+            _hook.IsContinuationVisible = false;
+            _hook.SuggestionCount = _dualTrack.HasText ? _dualTrack.Suggestions.Count : 0;
+        }
+
+        private string RecordDualTrackTelemetry(
+            FeishuChatSnapshot snap, int policyVersion, long latencyMs, bool usedVisual,
+            List<ReplySuggestion> suggestions, List<ReactionSuggestion> reactions, LarkCliResolvedContext lctx, bool skip)
+        {
+            if (skip || !_cfg.EvolutionEnabled || _cfg.MockMode || snap == null) return "";
+            string incoming = "";
+            if (lctx != null && lctx.Messages != null && lctx.Messages.Count > 0)
+                incoming = lctx.Messages[lctx.Messages.Count - 1].Text ?? "";
+            else if (snap.Messages != null && snap.Messages.Count > 0)
+                incoming = snap.Messages[snap.Messages.Count - 1].Text ?? "";
+
+            var rxCodes = (reactions != null && reactions.Count > 0)
+                ? reactions.Select(r => r.EmojiType).ToList()
+                : new List<string>();
+            string msgId = (lctx != null && !string.IsNullOrEmpty(lctx.LastMessageId))
+                ? lctx.LastMessageId
+                : (snap.ContentFingerprint ?? "");
+
+            _pendingEventId = _telemetry.RecordShown(
+                policyVersion,
+                snap.ChatName,
+                incoming,
+                suggestions,
+                latencyMs,
+                usedVisual,
+                rxCodes,
+                _cfg.Model,
+                lctx != null ? lctx.ChatId : "",
+                lctx != null ? lctx.ChatType : "group",
+                msgId);
+            _pendingEventChat = snap.ChatName;
+            _pendingEventAt = DateTime.UtcNow;
+            _pendingBaselineLastSelfText = GetBottomSelfMessageText(snap);
+            _awaitingPostEnterCheck = false;
+            return _pendingEventId;
+        }
+
+        private void AdoptReaction(ReactionSuggestion rx)
+        {
+            if (rx == null) return;
+            var snap = _latestSnap;
+            if (_cfg.MockMode)
+            {
+                _isShowingReactionFeedback = true;
+                _overlay.ShowReactionFeedback("applied", rx.DisplayGlyph, "演示表态 " + rx.Label, snap, ShouldUseDarkOverlay(snap));
+                _reactionFeedbackTimer.Interval = TimeSpan.FromMilliseconds(2200);
+                _reactionFeedbackTimer.Start();
+                return;
+            }
+
+            if (_activeLarkCtx == null || string.IsNullOrEmpty(_activeLarkCtx.LastMessageId)
+                || !_activeLarkCtx.LastMessageId.StartsWith("om_", StringComparison.Ordinal))
+            {
+                _isShowingReactionFeedback = true;
+                _overlay.ShowReactionFeedback("failed", rx.DisplayGlyph, "未能定位消息 ID，请确认 lark-cli 已登录", snap, ShouldUseDarkOverlay(snap));
+                _reactionFeedbackTimer.Interval = TimeSpan.FromMilliseconds(2500);
+                _reactionFeedbackTimer.Start();
+                return;
+            }
+
+            string msgId = _activeLarkCtx.LastMessageId;
+            string evId = _pendingEventId;
+            _impressionGate.Dismiss(_activeImpressionKey);
+            _quietTracker.Reset(_activeChatKey);
+            if (snap != null) _dismissedFingerprints.Add(snap.ContentFingerprint);
+            CancelPendingPrediction();
+            ClearPendingEvent();
+
+            _isShowingReactionFeedback = true;
+            _overlay.ShowReactionFeedback("sending", rx.DisplayGlyph, "正在表态 " + rx.Label + "…", snap, ShouldUseDarkOverlay(snap));
+            _hook.IsOverlayVisible = true;
+            _hook.IsContinuationVisible = false;
+            _hook.SuggestionCount = 0;
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    string rid = await _larkCli.AddReactionAsync(_cfg, msgId, rx.EmojiType, CancellationToken.None);
+                    PostUi(() =>
+                    {
+                        _lastAppliedReactionMsgId = msgId;
+                        _lastAppliedReactionId = rid;
+                        _lastAppliedReactionGlyph = rx.DisplayGlyph;
+                        _lastAppliedReactionEventId = evId;
+                        if (_cfg.EvolutionEnabled && !string.IsNullOrEmpty(evId))
+                        {
+                            _telemetry.RecordReactionClicked(evId, rx.EmojiType);
+                            RefreshEvoWindowIfOpen();
+                            MaybeTriggerAutoEvolution();
+                        }
+                        var curSnap = _latestSnap ?? snap;
+                        _isShowingReactionFeedback = true;
+                        _overlay.ShowReactionFeedback("applied", rx.DisplayGlyph, "已表态 " + rx.Label, curSnap, ShouldUseDarkOverlay(curSnap));
+                        _reactionFeedbackTimer.Stop();
+                        _reactionFeedbackTimer.Interval = TimeSpan.FromMilliseconds(3200);
+                        _reactionFeedbackTimer.Start();
+                        AppLog.Info("Applied reaction emoji=" + rx.EmojiType + " rid=" + rid);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("AddReaction failed: " + ex.Message);
+                    PostUi(() =>
+                    {
+                        var curSnap = _latestSnap ?? snap;
+                        string err = ex.Message.Length > 34 ? ex.Message.Substring(0, 34) + "…" : ex.Message;
+                        _isShowingReactionFeedback = true;
+                        _overlay.ShowReactionFeedback("failed", rx.DisplayGlyph, "表态失败：" + err, curSnap, ShouldUseDarkOverlay(curSnap));
+                        _reactionFeedbackTimer.Stop();
+                        _reactionFeedbackTimer.Interval = TimeSpan.FromMilliseconds(2600);
+                        _reactionFeedbackTimer.Start();
+                    });
                 }
             });
         }
 
-        private void PresentSuggestions(List<ReplySuggestion> suggestions, bool usedVisual, long latencyMs, FeishuChatSnapshot snap, int policyVersion)
+        private void UndoLastReaction()
         {
-            _currentSuggestions = suggestions;
-            _lastUsedVisual = usedVisual;
-            _lastIsMock = false;
-            _overlay.ShowSuggestions(suggestions, usedVisual, false, snap, ShouldUseDarkOverlay(snap), _cfg.AdoptAction == "send");
-            _hook.IsOverlayVisible = true;
-            _hook.SuggestionCount = suggestions.Count;
-
-            if (_cfg.EvolutionEnabled && !_cfg.MockMode && snap != null)
+            if (string.IsNullOrEmpty(_lastAppliedReactionMsgId) || string.IsNullOrEmpty(_lastAppliedReactionId))
             {
-                string incoming = (snap.Messages != null && snap.Messages.Count > 0)
-                    ? snap.Messages[snap.Messages.Count - 1].Text
-                    : "";
-                _pendingEventId = _telemetry.RecordShown(policyVersion, snap.ChatName, incoming, suggestions, latencyMs, usedVisual);
-                _pendingEventChat = snap.ChatName;
-                _pendingEventAt = DateTime.UtcNow;
-                _pendingBaselineLastSelfText = GetBottomSelfMessageText(snap);
-                _awaitingPostEnterCheck = false;
+                _isShowingReactionFeedback = false;
+                _overlay.HideBar();
+                return;
             }
+            _reactionFeedbackTimer.Stop();
+            string msgId = _lastAppliedReactionMsgId;
+            string rid = _lastAppliedReactionId;
+            string glyph = _lastAppliedReactionGlyph;
+            string evId = _lastAppliedReactionEventId;
+            ClearReactionFeedbackState();
+
+            var snap = _latestSnap;
+            _overlay.ShowReactionFeedback("sending", glyph, "正在撤销…", snap, ShouldUseDarkOverlay(snap));
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    await _larkCli.DeleteReactionAsync(_cfg, msgId, rid, CancellationToken.None);
+                    PostUi(() =>
+                    {
+                        if (_cfg.EvolutionEnabled && !string.IsNullOrEmpty(evId))
+                        {
+                            _telemetry.RecordReactionUndone(evId);
+                            RefreshEvoWindowIfOpen();
+                        }
+                        _isShowingReactionFeedback = false;
+                        _overlay.HideBar();
+                        _hook.IsOverlayVisible = false;
+                        AppLog.Info("Undid reaction rid=" + rid);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("UndoReaction failed: " + ex.Message);
+                    PostUi(() =>
+                    {
+                        var curSnap = _latestSnap ?? snap;
+                        _overlay.ShowReactionFeedback("failed", glyph, "撤销失败", curSnap, ShouldUseDarkOverlay(curSnap));
+                        _reactionFeedbackTimer.Interval = TimeSpan.FromMilliseconds(2000);
+                        _reactionFeedbackTimer.Start();
+                    });
+                }
+            });
+        }
+
+        private void ClearReactionFeedbackState()
+        {
+            _lastAppliedReactionMsgId = "";
+            _lastAppliedReactionId = "";
+            _lastAppliedReactionGlyph = "";
+            _lastAppliedReactionEventId = "";
+        }
+
+        private void HandleFeishuTypingKey()
+        {
+            if (!_lastFrontmost || !_cfg.Enabled || _cfg.MockMode) return;
+
+            // User is actively typing -> cancel current continuation and restart pause timer
+            CancelTypingContinuation();
+            if (_hook.IsContinuationVisible)
+            {
+                _overlay.HideBar();
+                _hook.IsOverlayVisible = false;
+            }
+
+            if (_cfg.TypingContinuationEnabled && _typingPauseTimer != null)
+            {
+                _typingPauseTimer.Stop();
+                _typingPauseTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(200, Math.Min(1500, _cfg.TypingPauseMs)));
+                _typingPauseTimer.Start();
+                _clickWake.Set();
+            }
+        }
+
+        private void TriggerTypingContinuation()
+        {
+            if (!_lastFrontmost || !_cfg.Enabled || !_cfg.TypingContinuationEnabled || _cfg.MockMode) return;
+            if (_autoSendText != null || _isShowingReactionFeedback) return;
+
+            var snap = _latestSnap;
+            if (snap == null || string.IsNullOrEmpty(snap.ChatName) || !_cfg.IsChatAllowed(snap.ChatName)) return;
+            if (!snap.IsInputFocused) return;
+
+            string draft = (snap.DraftText ?? "").TrimEnd('\r', '\n');
+            if (draft.Trim().Length < 2 || draft.Length > 120) return;
+            if (string.Equals(draft, _activeContinuationDraft, StringComparison.Ordinal)
+                && string.Equals(snap.ChatName, _activeContinuationChat, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            string apiKey = SecureKeyStore.LoadKey(_cfg.ProviderId);
+            bool keyOptional = string.Equals(_cfg.ProviderId, "custom", StringComparison.OrdinalIgnoreCase);
+            if (!keyOptional && string.IsNullOrWhiteSpace(apiKey)) return;
+
+            CancelPendingPrediction();
+            CancelTypingContinuation();
+            int cGen = ++_continuationGeneration;
+            _continuationCts = new CancellationTokenSource();
+            var ct = _continuationCts.Token;
+            var lctx = _activeLarkCtx;
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    var res = await _llm.PredictContinuationAsync(_cfg, apiKey, snap, lctx, draft, ct);
+                    if (ct.IsCancellationRequested || string.IsNullOrWhiteSpace(res.Continuation)) return;
+
+                    PostUi(() =>
+                    {
+                        if (cGen != _continuationGeneration || !_lastFrontmost) return;
+                        var cur = _latestSnap;
+                        if (cur == null || !string.Equals(cur.ChatName, snap.ChatName, StringComparison.Ordinal)) return;
+                        string curDraft = (cur.DraftText ?? "").TrimEnd('\r', '\n');
+                        if (!string.Equals(curDraft, draft, StringComparison.Ordinal)) return;
+
+                        _activeContinuationSuffix = res.Continuation;
+                        _activeContinuationDraft = draft;
+                        _activeContinuationChat = cur.ChatName;
+                        _overlay.ShowContinuation(res.Continuation, cur, ShouldUseDarkOverlay(cur));
+                        _hook.IsOverlayVisible = true;
+                        _hook.IsContinuationVisible = true;
+                        _hook.SuggestionCount = 0;
+                        AppLog.Info(string.Format("Continuation OK model={0} ms={1} len={2}", res.ModelUsed, res.ElapsedMs, res.Continuation.Length));
+                    });
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    AppLog.Info("Continuation skipped: " + ex.Message);
+                }
+            });
+        }
+
+        private void AcceptContinuation()
+        {
+            if (string.IsNullOrWhiteSpace(_activeContinuationSuffix)) return;
+            string suffix = _activeContinuationSuffix;
+            var snap = _latestSnap;
+            CancelTypingContinuation();
+            _overlay.HideBar();
+            _hook.IsOverlayVisible = false;
+            _hook.IsContinuationVisible = false;
+            _hook.SuggestionCount = 0;
+
+            // Safety redline: Tab continuation ONLY pastes suffix into the input box; NEVER auto-sends!
+            ClipboardPaster.PasteIntoFeishu(suffix, snap, _ui);
+            AppLog.Info("Accepted Tab continuation len=" + suffix.Length);
+        }
+
+        private void CancelTypingContinuation()
+        {
+            _continuationGeneration++;
+            if (_typingPauseTimer != null) _typingPauseTimer.Stop();
+            if (_continuationCts != null)
+            {
+                try { _continuationCts.Cancel(); _continuationCts.Dispose(); } catch { }
+                _continuationCts = null;
+            }
+            _activeContinuationSuffix = "";
+            _hook.IsContinuationVisible = false;
         }
 
         private void AdoptSuggestion(int idx, bool shiftHeld)
@@ -1014,6 +1800,7 @@ namespace LarkPredictWin
             string text = _currentSuggestions[idx].Text;
             var snap = _latestSnap;
 
+            _quietTracker.Record(ChatQuietTracker.Interaction.Adopted, _activeImpressionKey, _activeConversationKey, _activeChatKey, _activeEffPolicy);
             if (_cfg.EvolutionEnabled && !string.IsNullOrEmpty(_pendingEventId))
             {
                 _telemetry.RecordClicked(_pendingEventId, idx, text);
@@ -1022,9 +1809,11 @@ namespace LarkPredictWin
             }
 
             CancelPendingPrediction();
+            CancelTypingContinuation();
             if (snap != null) _dismissedFingerprints.Add(snap.ContentFingerprint);
             _overlay.HideBar();
             _hook.IsOverlayVisible = false;
+            _hook.IsContinuationVisible = false;
             _hook.SuggestionCount = 0;
 
             ClipboardPaster.PasteIntoFeishu(text, snap, _ui);
@@ -1103,36 +1892,72 @@ namespace LarkPredictWin
         private void DismissCurrent()
         {
             ClearPendingAutoSend();
-            if (_cfg.EvolutionEnabled && !string.IsNullOrEmpty(_pendingEventId))
+            _isShowingReactionFeedback = false;
+            if (_reactionFeedbackTimer != null) _reactionFeedbackTimer.Stop();
+            ClearReactionFeedbackState();
+
+            if (!_hook.IsContinuationVisible)
             {
-                _telemetry.RecordDismissed(_pendingEventId);
+                _impressionGate.Dismiss(_activeImpressionKey);
+                _quietTracker.Record(ChatQuietTracker.Interaction.Dismissed, _activeImpressionKey, _activeConversationKey, _activeChatKey, _activeEffPolicy);
+                if (_cfg.EvolutionEnabled && !string.IsNullOrEmpty(_pendingEventId))
+                {
+                    _telemetry.RecordDismissed(_pendingEventId);
+                }
             }
+
             CancelPendingPrediction();
+            CancelTypingContinuation();
             if (_latestSnap != null) _dismissedFingerprints.Add(_latestSnap.ContentFingerprint);
             _overlay.HideBar();
             _hook.IsOverlayVisible = false;
+            _hook.IsContinuationVisible = false;
             _hook.SuggestionCount = 0;
+        }
+
+        private bool HasPendingPredictionTasks()
+        {
+            return _textCts != null || _reactionCts != null || _ctxCts != null;
         }
 
         private void CancelPendingPrediction()
         {
             _generation++;
-            if (_predCts != null)
+            if (_textCts != null)
             {
-                try { _predCts.Cancel(); _predCts.Dispose(); } catch { }
-                _predCts = null;
+                try { _textCts.Cancel(); _textCts.Dispose(); } catch { }
+                _textCts = null;
+            }
+            if (_reactionCts != null)
+            {
+                try { _reactionCts.Cancel(); _reactionCts.Dispose(); } catch { }
+                _reactionCts = null;
+            }
+            if (_ctxCts != null)
+            {
+                try { _ctxCts.Cancel(); _ctxCts.Dispose(); } catch { }
+                _ctxCts = null;
             }
         }
 
         private void MaybeTriggerAutoEvolution()
         {
             if (!_cfg.EvolutionEnabled || _cfg.MockMode || _isEvolutionRunning) return;
-            long hoursSince = (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - _telemetry.LastEvolutionUnix) / 3600;
-            if (_telemetry.LastEvolutionUnix > 0 && hoursSince < 20) return;
-            var sum = _telemetry.BuildSummary(_policy.Version);
-            if (sum.NewSamplesSinceLastEvolution >= _cfg.EvolutionAutoTriggerSamples)
+            var sum = _telemetry.BuildSummary(_policy.Version, _cfg.EvolutionMinInScopePerVersion, _cfg.EvolutionMinImpressionsPerVersion);
+            var curRow = sum.VersionScoreboard.FirstOrDefault(r => r.Version == _policy.Version);
+            DateTime effectiveSince;
+            if (!DateTime.TryParse(_policy.UpdatedAtUtc, out effectiveSince))
+                effectiveSince = DateTime.UtcNow;
+            effectiveSince = effectiveSince.ToUniversalTime();
+            DateTime? lastAuto = _telemetry.LastEvolutionUnix > 0
+                ? (DateTime?)DateTimeOffset.FromUnixTimeSeconds(_telemetry.LastEvolutionUnix).UtcDateTime
+                : null;
+            bool hasPending = CountPendingProposals() > 0;
+
+            if (EvolutionGate.CanAutoRun(curRow, effectiveSince, hasPending, lastAuto))
             {
-                AppLog.Info("Auto-triggering strategy evolution samples=" + sum.NewSamplesSinceLastEvolution);
+                AppLog.Info(string.Format("Auto-triggering strategy evolution v={0} inScope={1} impressions={2}",
+                    _policy.Version, curRow != null ? curRow.InScope : 0, curRow != null ? curRow.Impressions : 0));
                 TriggerEvolutionDiagnosis(false);
             }
         }
@@ -1160,8 +1985,8 @@ namespace LarkPredictWin
                 return;
             }
 
-            _telemetry.FinalizeExpiredPending(120);
-            var sum = _telemetry.BuildSummary(_policy.Version);
+            _telemetry.FinalizeExpiredPending(300);
+            var sum = _telemetry.BuildSummary(_policy.Version, _cfg.EvolutionMinInScopePerVersion, _cfg.EvolutionMinImpressionsPerVersion);
             var policySnap = _policy.Clone();
 
             _isEvolutionRunning = true;
@@ -1216,7 +2041,18 @@ namespace LarkPredictWin
         private void ApproveProposal(EvolutionRunRecord run)
         {
             if (run == null || run.Proposal == null || run.Proposal.Patch == null) return;
-            _policy = PolicyStore.ApplyPatch(_policy, run.Proposal.Patch, run.Proposal.Rationale);
+            var review = StrategyProposalValidator.Validate(run.Proposal, _policy, true);
+            if (!review.Valid)
+            {
+                System.Windows.MessageBox.Show(
+                    "该提案未通过确定性校验，已阻止热更新：\n\n• " + string.Join("\n• ", review.Errors),
+                    "无法批准提案",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+            string rationale = !string.IsNullOrWhiteSpace(review.Rationale) ? review.Rationale : run.Proposal.Rationale;
+            _policy = PolicyStore.ApplyPatch(_policy, run.Proposal.Patch, rationale);
             EvolutionRunStore.UpdateStatus(run.RunId, "approved", _policy.Version);
             _cachedPendingProposals = CountPendingProposals();
             _cache.Clear();
@@ -1286,6 +2122,7 @@ namespace LarkPredictWin
             _onboardingWin = new OnboardingWindow(
                 _cfg,
                 _llm,
+                _larkCli,
                 () =>
                 {
                     if (!string.IsNullOrWhiteSpace(_backgroundFeishuChatName))
@@ -1361,6 +2198,7 @@ namespace LarkPredictWin
             _setupWin = new SetupWindow(
                 _cfg,
                 _llm,
+                _larkCli,
                 () => _lastChatName,
                 BuildDiagnosticsText,
                 updated =>
@@ -1372,11 +2210,16 @@ namespace LarkPredictWin
                     RebuildTrayMenu();
                     RefreshEvoWindowIfOpen();
                     RefreshBadge();
-                    if (_overlay.IsBarVisible && _currentSuggestions.Count > 0 && _latestSnap != null)
+                    if (!_cfg.IsEmojiReactionsActive && _dualTrack != null)
                     {
-                        _overlay.ShowSuggestions(_currentSuggestions, _lastUsedVisual, _lastIsMock, _latestSnap, ShouldUseDarkOverlay(_latestSnap), _cfg.AdoptAction == "send");
+                        _dualTrack.ReactionStatus = ReactionTrackStatus.Disabled;
+                        _dualTrack.Reactions = new List<ReactionSuggestion>();
                     }
-                    AppLog.Info("Config updated provider=" + _cfg.ProviderId + " model=" + _cfg.Model + " expert=" + _cfg.EffectiveEvolutionModel() + " theme=" + _cfg.OverlayThemeMode);
+                    if (_overlay.IsBarVisible && _dualTrack != null && _dualTrack.ShouldBeVisible && _latestSnap != null)
+                    {
+                        RenderDualTrackOverlay(_latestSnap);
+                    }
+                    AppLog.Info("Config updated provider=" + _cfg.ProviderId + " model=" + _cfg.Model + " larkCli=" + _cfg.LarkCliEnabled + " rx=" + _cfg.IsEmojiReactionsActive + " expert=" + _cfg.EffectiveEvolutionModel() + " theme=" + _cfg.OverlayThemeMode);
                     if (wasFirstRun && _cfg.WhitelistOnly && (_cfg.AllowedChats == null || _cfg.AllowedChats.Count == 0))
                     {
                         _tray.ShowBalloonTip(5000, "LarkPredict 已就绪",
@@ -1403,7 +2246,7 @@ namespace LarkPredictWin
             _evoWin = new EvolutionCenterWindow(
                 () => _cfg,
                 () => _policy,
-                () => _telemetry.BuildSummary(_policy.Version),
+                () => _telemetry.BuildSummary(_policy.Version, _cfg.EvolutionMinInScopePerVersion, _cfg.EvolutionMinImpressionsPerVersion),
                 () => EvolutionRunStore.Load(),
                 () => _isEvolutionRunning,
                 () => _lastEvolutionError,
@@ -1550,7 +2393,10 @@ namespace LarkPredictWin
             _clickWake.Set();
             if (_wakeEvent != null) { try { _wakeEvent.Set(); } catch { } }
             if (_reconcileTimer != null) _reconcileTimer.Stop();
+            if (_typingPauseTimer != null) _typingPauseTimer.Stop();
+            if (_reactionFeedbackTimer != null) _reactionFeedbackTimer.Stop();
             CancelPendingPrediction();
+            CancelTypingContinuation();
             _hook.Dispose();
             _overlay.HideBar();
             _overlay.Close();

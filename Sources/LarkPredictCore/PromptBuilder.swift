@@ -17,7 +17,8 @@ public enum PromptBuilder {
         owner: OwnerProfile,
         styleSamples: [String],
         policy: EffectiveChatPolicy,
-        chatType: String = "group"
+        chatType: String = "group",
+        includeReactions: Bool = false
     ) -> String {
         let clampedChars = min(35, max(8, policy.maxReplyChars))
         let intents = policy.intentPresets.isEmpty ? ["确认", "追问", "推进"] : policy.intentPresets
@@ -51,52 +52,116 @@ public enum PromptBuilder {
         for directive in policy.toneDirectives.prefix(4) {
             parts.append("- 额外策略偏好：\(directive)")
         }
-        if policy.reactionEnabled {
-            let isCasual = FeishuReactionCatalog.isCasualChatType(chatType)
-            let poolSpecs = FeishuReactionCatalog.curatedSpecs(forChatType: chatType)
-            let poolList = poolSpecs.map { "\($0.emojiType)(\($0.defaultLabel))" }.joined(separator: "、")
-            let allowedSet = Set(poolSpecs.map(\.emojiType)).union(policy.perChatPreferredReactionEmojis)
-            let visiblePreferred = policy.preferredReactionEmojis.filter { allowedSet.contains($0) }
-            let preferredDisplay = (visiblePreferred.isEmpty ? policy.preferredReactionEmojis : visiblePreferred).joined(separator: ", ")
-            if policy.alwaysShowReactions {
-                let exampleEmojis = isCasual
-                    ? "思考 `THINKING`、记下了 `Pin`、跟进中 `OnIt`、收到 `OK`、捂脸 `FACEPALM`、狗头 `HUSKY`"
-                    : "思考 `THINKING`、记下了 `Pin`、跟进中 `OnIt`、收到 `OK`、捂脸 `FACEPALM`、加油 `MUSCLE`"
-                parts.append(contentsOf: [
-                    "",
-                    "飞书表情表态（Reaction）决策规范（所有非本人消息固定输出匹配度最高的 \(policy.maxReactions) 个）：",
-                    "- 可选表情池（\(isCasual ? "私聊全量精选池" : "工作群安全精选池")）：\(poolList)。",
-                    "- 用户高频偏好参考（优先考虑，但以当前语境匹配度为准）：\(preferredDisplay)。",
-                    "- 必出原则：只要最后一条消息不是你本人发出，**必须返回恰好 \(policy.maxReactions) 个**与当前上下文语义和情绪匹配度最高的 `reactions`（按匹配度从高到低排，禁止返回空数组；`label` 控制 2–4 字）。哪怕对方在问具体问题或讨论方案，也要选出最贴合当前语境/态度的 2 个表情（例如\(exampleEmojis)等）；同时文字 `suggestions` 保持 3 条有信息量的自然短回复，避免与表情完全重复的空洞套话。",
-                    "- 仅当最后一条消息是你本人发出时，返回空数组 `reactions: []`。",
-                ])
-            } else {
-                let sensitivityDesc: String
-                switch policy.reactionSensitivity {
-                case .conservative:
-                    sensitivityDesc = "保守（仅当明显无需文字、只需点头/确认时才给表情）"
-                case .balanced:
-                    sensitivityDesc = "均衡（收到同步、完成通知、感谢、无歧义指令时积极给表态）"
-                case .proactive:
-                    sensitivityDesc = "积极（只要能先用表情表态传递已知晓/认同，哪怕同时给补充文字也优先附带表情）"
-                }
-                parts.append(contentsOf: [
-                    "",
-                    "飞书表情表态（Reaction）决策规范（按需动态给出，最多 \(policy.maxReactions) 个）：",
-                    "- 当前灵敏度：\(sensitivityDesc)。",
-                    "- 可选表情池：\(poolList)。",
-                    "- 偏好 `emojiType`：\(preferredDisplay)。",
-                    "- 触发原则：若最后一条消息属于进度同步、通知已发布/已修复、感谢致意、日常闲聊认同等无需长篇文字的语境，请返回 1–\(policy.maxReactions) 个 `reactions`（`label` 控制 2–4 字，如“收到”“赞”“已搞定”）；并且文字 `suggestions` 不要再生成“好的/收到/OK”这类与表情完全重复的废话，改为 2–3 条有信息量的补充/跟进短句。",
-                    "- 禁止给表情的情况：如果对方在问开放式具体问题需要你给出数据/结论/排期，或者最后一条消息是你自己发出的，请务必返回空数组 `reactions: []`。",
-                ])
-            }
-            for hint in policy.reactionTriggerHints.prefix(3) {
-                parts.append("- 额外表态触发线索：\(hint)")
-            }
-        } else {
-            parts.append("- 当前已关闭表情表态推荐，请固定返回 `reactions: []`。")
+        if includeReactions {
+            parts.append(contentsOf: buildReactionRulesLines(policy: policy, chatType: chatType))
         }
         return parts.joined(separator: "\n")
+    }
+
+    /// Dedicated system prompt for the independent emoji reaction track (decoupled from text replies).
+    public static func buildReactionSystemInstruction(
+        owner: OwnerProfile,
+        policy: EffectiveChatPolicy,
+        chatType: String = "group"
+    ) -> String {
+        var parts: [String] = [
+            "你是一个专为飞书（Lark）设计的极速消息表情表态（Reaction）匹配助手。",
+            "你的唯一任务是站在说话人本人（\(owner.selfName.isEmpty ? "用户本人" : owner.selfName)）视角，为对方最后一条消息挑选最贴切的飞书表情表态，不生成任何文字回复。",
+        ]
+        if let toneNote = policy.chatToneNote, !toneNote.isEmpty {
+            parts.append("- 当前会话氛围：\(toneNote)")
+        }
+        parts.append(contentsOf: buildReactionRulesLines(policy: policy, chatType: chatType))
+        return parts.joined(separator: "\n")
+    }
+
+    private static func buildReactionRulesLines(
+        policy: EffectiveChatPolicy,
+        chatType: String
+    ) -> [String] {
+        guard policy.reactionEnabled else {
+            return ["- 当前已关闭表情表态推荐，请固定返回 `reactions: []`。"]
+        }
+        let isCasual = FeishuReactionCatalog.isCasualChatType(chatType)
+        let poolSpecs = FeishuReactionCatalog.curatedSpecs(forChatType: chatType)
+        let poolList = poolSpecs.map { "\($0.emojiType)(\($0.defaultLabel))" }.joined(separator: "、")
+        let allowedSet = Set(poolSpecs.map(\.emojiType)).union(policy.perChatPreferredReactionEmojis)
+        let visiblePreferred = policy.preferredReactionEmojis.filter { allowedSet.contains($0) }
+        let preferredDisplay = (visiblePreferred.isEmpty ? policy.preferredReactionEmojis : visiblePreferred).joined(separator: ", ")
+
+        var parts: [String] = []
+        if policy.alwaysShowReactions {
+            let exampleEmojis = isCasual
+                ? "思考 `THINKING`、记下了 `Pin`、跟进中 `OnIt`、收到 `OK`、捂脸 `FACEPALM`、狗头 `HUSKY`"
+                : "思考 `THINKING`、记下了 `Pin`、跟进中 `OnIt`、收到 `OK`、捂脸 `FACEPALM`、加油 `MUSCLE`"
+            parts.append(contentsOf: [
+                "",
+                "飞书表情表态（Reaction）决策规范（所有非本人消息固定输出匹配度最高的 \(policy.maxReactions) 个）：",
+                "- 可选表情池（\(isCasual ? "私聊全量精选池" : "工作群安全精选池")）：\(poolList)。",
+                "- 用户高频偏好参考（优先考虑，但以当前语境匹配度为准）：\(preferredDisplay)。",
+                "- 必出原则：只要最后一条消息不是你本人发出，**必须返回恰好 \(policy.maxReactions) 个**与当前上下文语义和情绪匹配度最高的 `reactions`（按匹配度从高到低排，禁止返回空数组；`label` 控制 2–4 字）。哪怕对方在问具体问题或讨论方案，也要选出最贴合当前语境/态度的 \(policy.maxReactions) 个表情（例如\(exampleEmojis)等）。",
+                "- 仅当最后一条消息是你本人发出时，返回空数组 `reactions: []`。",
+            ])
+        } else {
+            let sensitivityDesc: String
+            switch policy.reactionSensitivity {
+            case .conservative:
+                sensitivityDesc = "保守（仅当明显无需文字、只需点头/确认时才给表情）"
+            case .balanced:
+                sensitivityDesc = "均衡（收到同步、完成通知、感谢、无歧义指令时积极给表态）"
+            case .proactive:
+                sensitivityDesc = "积极（只要能先用表情表态传递已知晓/认同，哪怕同时给补充文字也优先附带表情）"
+            }
+            parts.append(contentsOf: [
+                "",
+                "飞书表情表态（Reaction）决策规范（按需动态给出，最多 \(policy.maxReactions) 个）：",
+                "- 当前灵敏度：\(sensitivityDesc)。",
+                "- 可选表情池（\(isCasual ? "私聊全量精选池" : "工作群安全精选池")）：\(poolList)。",
+                "- 偏好 `emojiType`：\(preferredDisplay)。",
+                "- 触发原则：若最后一条消息属于进度同步、通知已发布/已修复、感谢致意、日常闲聊认同等无需长篇文字的语境，请返回 1–\(policy.maxReactions) 个 `reactions`（`label` 控制 2–4 字，如“收到”“赞”“已搞定”）。",
+                "- 禁止给表情的情况：如果对方在问开放式具体问题需要你给出数据/结论/排期，或者最后一条消息是你自己发出的，请务必返回空数组 `reactions: []`。",
+            ])
+        }
+        for hint in policy.reactionTriggerHints.prefix(3) {
+            parts.append("- 额外表态触发线索：\(hint)")
+        }
+        return parts
+    }
+
+    public static func buildReactionUserPrompt(
+        chatName: String,
+        messages: [ChatMessage],
+        axVisibleFallback: [String],
+        isThread: Bool = false
+    ) -> String {
+        var lines: [String] = []
+        let cleanTitle = chatName.isEmpty ? (isThread ? "飞书话题 (Thread)" : "未命名会话") : chatName
+        lines.append("当前会话：\(cleanTitle)\(isThread ? " [飞书话题 Thread]" : "")")
+        lines.append("近期对话记录（按时间正序）：")
+        if !messages.isEmpty {
+            for msg in messages.suffix(8) {
+                let sender = msg.senderName.isEmpty ? "成员" : msg.senderName
+                let body = msg.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                let clipped = body.count > 220 ? String(body.prefix(220)) + "…" : body
+                lines.append("[\(sender)]: \(clipped.isEmpty ? "[\(msg.msgType)]" : clipped)")
+            }
+        } else {
+            let cleanFallback = AXTextCleaner.filterRealMessageLines(axVisibleFallback, chatName: chatName)
+            if !cleanFallback.isEmpty {
+                lines.append(contentsOf: cleanFallback.suffix(8))
+            }
+        }
+        if let lastRx = messages.last?.reactions, !lastRx.isEmpty {
+            let summary = lastRx.map { rx in
+                let selfTag = rx.includesSelf ? "(我已点)" : ""
+                return "\(rx.emojiType) \(FeishuReactionCatalog.glyph(for: rx.emojiType))×\(rx.count)\(selfTag)"
+            }.joined(separator: "、")
+            lines.append("")
+            lines.append("最后一条消息已有同事表态：\(summary)（你本人已经点过的表情不要重复推荐；若适合跟队可优先考虑同事已点的安全表情）。")
+        }
+        lines.append("")
+        lines.append("请为最后一条消息挑选最贴切的表情表态（仅输出 JSON 的 reactions 数组）。")
+        return lines.joined(separator: "\n")
     }
 
     public static func buildReplyUserPrompt(
@@ -145,14 +210,7 @@ public enum PromptBuilder {
 
         if isLastMessageFromSelf {
             lines.append("")
-            lines.append("（注：上一条消息是你本人之前发出的，你现在主动唤出了补充建议；请结合语境给出 3 条自然的补充说明、跟进追问或承接下一句的简短口语回复，不要重复自己刚说过的话，且 reactions 必须为空数组。）")
-        } else if let lastRx = messages.last?.reactions, !lastRx.isEmpty {
-            let summary = lastRx.map { rx in
-                let selfTag = rx.includesSelf ? "(我已点)" : ""
-                return "\(rx.emojiType) \(FeishuReactionCatalog.glyph(for: rx.emojiType))×\(rx.count)\(selfTag)"
-            }.joined(separator: "、")
-            lines.append("")
-            lines.append("最后一条消息已有同事表态：\(summary)（你本人已经点过的表情不要重复推荐；若适合跟队可优先考虑同事已点的表情）。")
+            lines.append("（注：上一条消息是你本人之前发出的，你现在主动唤出了补充建议；请结合语境给出 3 条自然的补充说明、跟进追问或承接下一句的简短口语回复，不要重复自己刚说过的话。）")
         }
 
         lines.append("")

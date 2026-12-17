@@ -925,6 +925,26 @@ public final class TelemetryStore: @unchecked Sendable {
         sqlite3_step(stmt)
     }
 
+    public func updateShownReactions(eventId: String, shownReactions: [String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db = try? ensureOpenLocked() else { return }
+
+        let sql = """
+        UPDATE prediction_events
+        SET shown_reactions_json = ?
+        WHERE event_id = ? AND chosen_reaction_emoji IS NULL;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        defer { sqlite3_finalize(stmt) }
+
+        let encoded = (try? String(data: JSONEncoder().encode(shownReactions), encoding: .utf8)) ?? "[]"
+        sqlite3_bind_text(stmt, 1, encoded, -1, sqliteTransient)
+        sqlite3_bind_text(stmt, 2, eventId, -1, sqliteTransient)
+        sqlite3_step(stmt)
+    }
+
     public func recordReactionClicked(eventId: String, emojiType: String) {
         lock.lock()
         defer { lock.unlock() }

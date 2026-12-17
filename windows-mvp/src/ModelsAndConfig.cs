@@ -210,9 +210,20 @@ namespace LarkPredictWin
         public string OverlayThemeMode { get; set; } // "auto" | "washi" | "sumi"
         public string AdoptAction { get; set; } // "fill" | "send"
 
+        // Optional lark-cli integration & decoupled reaction / Tab-continuation parity with macOS
+        public bool LarkCliEnabled { get; set; }
+        public string LarkCliPath { get; set; }
+        public bool EmojiReactionsEnabled { get; set; }
+        public string ReactionModel { get; set; } // empty = follow main Model
+        public bool TypingContinuationEnabled { get; set; }
+        public int TypingPauseMs { get; set; }
+        public string ContinuationModel { get; set; } // empty = follow main Model
+
         // Strategy self-evolution (BYOK configurable Strategy Expert Model)
         public bool EvolutionEnabled { get; set; }
         public int EvolutionAutoTriggerSamples { get; set; }
+        public int EvolutionMinInScopePerVersion { get; set; }
+        public int EvolutionMinImpressionsPerVersion { get; set; }
         public bool EvolutionUseSeparateProvider { get; set; }
         public string EvolutionProviderId { get; set; }
         public string EvolutionProviderKind { get; set; }
@@ -242,8 +253,18 @@ namespace LarkPredictWin
             OverlayThemeMode = "auto";
             AdoptAction = "fill";
 
+            LarkCliEnabled = false;
+            LarkCliPath = "";
+            EmojiReactionsEnabled = true;
+            ReactionModel = "";
+            TypingContinuationEnabled = true;
+            TypingPauseMs = 400;
+            ContinuationModel = "";
+
             EvolutionEnabled = true;
             EvolutionAutoTriggerSamples = 20;
+            EvolutionMinInScopePerVersion = 20;
+            EvolutionMinImpressionsPerVersion = 60;
             EvolutionUseSeparateProvider = false;
             EvolutionProviderId = "";
             EvolutionProviderKind = "openai";
@@ -278,6 +299,25 @@ namespace LarkPredictWin
             if (!string.IsNullOrWhiteSpace(EvolutionModel))
                 return EvolutionModel.Trim();
             return Model;
+        }
+
+        public string EffectiveReactionModel()
+        {
+            if (!string.IsNullOrWhiteSpace(ReactionModel))
+                return ReactionModel.Trim();
+            return Model;
+        }
+
+        public string EffectiveContinuationModel()
+        {
+            if (!string.IsNullOrWhiteSpace(ContinuationModel))
+                return ContinuationModel.Trim();
+            return Model;
+        }
+
+        public bool IsEmojiReactionsActive
+        {
+            get { return LarkCliEnabled && EmojiReactionsEnabled; }
         }
 
         public string EffectiveEvolutionProxyUrl()
@@ -425,6 +465,7 @@ namespace LarkPredictWin
         public static string PolicyPath { get { return Path.Combine(DataDir, "policy.json"); } }
         public static string TelemetryPath { get { return Path.Combine(DataDir, "telemetry.json"); } }
         public static string EvolutionRunsPath { get { return Path.Combine(DataDir, "evolution-runs.json"); } }
+        public static string ChatIdCachePath { get { return Path.Combine(DataDir, "chat-id-cache.json"); } }
 
         public static string PolicyHistoryDir
         {
@@ -542,7 +583,7 @@ namespace LarkPredictWin
                 sb.AppendLine(string.Format("HasKey: {0} | Mock: {1} | WhitelistOnly: {2} (count={3}) | Evolution: {4} | AutoStart: {5}",
                     hasKey, cfg.MockMode, cfg.WhitelistOnly, cfg.AllowedChats != null ? cfg.AllowedChats.Count : 0,
                     cfg.EvolutionEnabled, StartupManager.IsEnabled()));
-                sb.AppendLine("ThemeMode: " + (cfg.OverlayThemeMode ?? "auto") + " | VisualFallback: " + cfg.VisualFallbackEnabled);
+                sb.AppendLine("ThemeMode: " + (cfg.OverlayThemeMode ?? "auto") + " | VisualFallback: " + cfg.VisualFallbackEnabled + " | LarkCli: " + cfg.LarkCliEnabled + " | Reactions: " + cfg.IsEmojiReactionsActive + " | TabCont: " + cfg.TypingContinuationEnabled);
             }
             if (policy != null)
             {
@@ -645,6 +686,11 @@ namespace LarkPredictWin
                 if (cfg.MutedChats == null) cfg.MutedChats = new List<string>();
                 if (cfg.StyleSamples == null) cfg.StyleSamples = new List<string>();
                 if (cfg.EvolutionAutoTriggerSamples < 5) cfg.EvolutionAutoTriggerSamples = 20;
+                if (cfg.EvolutionMinInScopePerVersion < 1) cfg.EvolutionMinInScopePerVersion = 20;
+                if (cfg.EvolutionMinImpressionsPerVersion < 1) cfg.EvolutionMinImpressionsPerVersion = 60;
+                if (cfg.TypingPauseMs < 150 || cfg.TypingPauseMs > 2000) cfg.TypingPauseMs = 400;
+                if (!json.Contains("\"EmojiReactionsEnabled\"")) cfg.EmojiReactionsEnabled = true;
+                if (!json.Contains("\"TypingContinuationEnabled\"")) cfg.TypingContinuationEnabled = true;
                 if (string.IsNullOrWhiteSpace(cfg.OverlayThemeMode)) cfg.OverlayThemeMode = "auto";
                 if (!string.Equals(cfg.AdoptAction, "send", StringComparison.Ordinal)) cfg.AdoptAction = "fill";
                 if (!json.Contains("\"EvolutionEnabled\"")) cfg.EvolutionEnabled = true;
