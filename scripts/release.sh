@@ -134,7 +134,9 @@ WIN_ZIP_PATH="$OUT_DIR/$WIN_ZIP_NAME"
 # 1. Build or import macOS portable .app.zip
 if [[ -n "$MAC_ZIP_ARG" ]]; then
   echo "==> Using provided macOS archive: $MAC_ZIP_ARG"
-  cp "$MAC_ZIP_ARG" "$MAC_ZIP_PATH"
+  if [[ ! "$MAC_ZIP_ARG" -ef "$MAC_ZIP_PATH" ]]; then
+    cp "$MAC_ZIP_ARG" "$MAC_ZIP_PATH"
+  fi
 else
   echo "==> Building distributable macOS app bundle (v${VERSION})"
   STAGE_MAC="$(mktemp -d)"
@@ -153,7 +155,9 @@ fi
 # 2. Build or import Windows portable .zip
 if [[ -n "$WIN_ZIP_ARG" ]]; then
   echo "==> Using provided Windows archive: $WIN_ZIP_ARG"
-  cp "$WIN_ZIP_ARG" "$WIN_ZIP_PATH"
+  if [[ ! "$WIN_ZIP_ARG" -ef "$WIN_ZIP_PATH" ]]; then
+    cp "$WIN_ZIP_ARG" "$WIN_ZIP_PATH"
+  fi
 elif [[ -n "${LARK_PREDICT_WIN_HOST:-}" ]]; then
   echo "==> Building & packaging Windows archive via SSH (flavor=${FLAVOR}, v${VERSION})"
   "$ROOT_DIR/windows-mvp/build_and_deploy_win.sh" package "$FLAVOR"
