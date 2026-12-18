@@ -558,6 +558,8 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
     public var decisionModel: String
     public var decisionFastReactionsEnabled: Bool
     public var decisionSemanticGradingEnabled: Bool
+    public var skippedUpdateVersion: String
+    public var lastNotifiedUpdateVersion: String
 
     public var mainModelProvider: MainModelProvider {
         MainModelProvider.detect(for: model)
@@ -617,7 +619,9 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
         emojiReactionsEnabled: Bool = true,
         decisionModel: String = "gemini-decision-1",
         decisionFastReactionsEnabled: Bool = true,
-        decisionSemanticGradingEnabled: Bool = true
+        decisionSemanticGradingEnabled: Bool = true,
+        skippedUpdateVersion: String = "",
+        lastNotifiedUpdateVersion: String = ""
     ) {
         self.enabled = enabled
         self.model = model
@@ -657,6 +661,8 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
         self.decisionModel = decisionModel
         self.decisionFastReactionsEnabled = decisionFastReactionsEnabled
         self.decisionSemanticGradingEnabled = decisionSemanticGradingEnabled
+        self.skippedUpdateVersion = skippedUpdateVersion
+        self.lastNotifiedUpdateVersion = lastNotifiedUpdateVersion
     }
 
     public static var defaultStrategyProposalsDir: String {
@@ -713,6 +719,8 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
         decisionModel = try c.decodeIfPresent(String.self, forKey: .decisionModel) ?? d.decisionModel
         decisionFastReactionsEnabled = try c.decodeIfPresent(Bool.self, forKey: .decisionFastReactionsEnabled) ?? d.decisionFastReactionsEnabled
         decisionSemanticGradingEnabled = try c.decodeIfPresent(Bool.self, forKey: .decisionSemanticGradingEnabled) ?? d.decisionSemanticGradingEnabled
+        skippedUpdateVersion = try c.decodeIfPresent(String.self, forKey: .skippedUpdateVersion) ?? d.skippedUpdateVersion
+        lastNotifiedUpdateVersion = try c.decodeIfPresent(String.self, forKey: .lastNotifiedUpdateVersion) ?? d.lastNotifiedUpdateVersion
     }
 }
 

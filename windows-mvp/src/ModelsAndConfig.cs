@@ -13,12 +13,12 @@ namespace LarkPredictWin
 {
     public static class AppMeta
     {
-        public const string Version = "0.1.0-alpha";
+        public const string Version = "0.2.0";
 #if INTERNAL_ALPHA
-        public const string BuildFlavor = "Internal Alpha";
+        public const string BuildFlavor = "Internal";
         public const bool HasInternalPreset = true;
 #else
-        public const string BuildFlavor = "Standard Alpha";
+        public const string BuildFlavor = "Standard";
         public const bool HasInternalPreset = false;
 #endif
     }
@@ -231,6 +231,10 @@ namespace LarkPredictWin
         public string EvolutionModel { get; set; }
         public string EvolutionProxyUrl { get; set; }
 
+        // Proactive update notification preferences
+        public string SkippedUpdateVersion { get; set; }
+        public string LastNotifiedUpdateVersion { get; set; }
+
         public AppConfig()
         {
             var def = ProviderCatalog.Presets[0];
@@ -271,6 +275,9 @@ namespace LarkPredictWin
             EvolutionBaseUrl = "";
             EvolutionModel = def.DefaultExpertModel ?? "";
             EvolutionProxyUrl = "";
+
+            SkippedUpdateVersion = "";
+            LastNotifiedUpdateVersion = "";
         }
 
         public string EffectiveEvolutionProviderId()
@@ -694,6 +701,8 @@ namespace LarkPredictWin
                 if (string.IsNullOrWhiteSpace(cfg.OverlayThemeMode)) cfg.OverlayThemeMode = "auto";
                 if (!string.Equals(cfg.AdoptAction, "send", StringComparison.Ordinal)) cfg.AdoptAction = "fill";
                 if (!json.Contains("\"EvolutionEnabled\"")) cfg.EvolutionEnabled = true;
+                if (cfg.SkippedUpdateVersion == null) cfg.SkippedUpdateVersion = "";
+                if (cfg.LastNotifiedUpdateVersion == null) cfg.LastNotifiedUpdateVersion = "";
                 return cfg;
             }
             catch (Exception ex)

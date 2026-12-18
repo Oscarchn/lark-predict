@@ -8,6 +8,7 @@ export TMPDIR="${TMPDIR:-/tmp}"
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-module-cache}"
 
 APP_NAME="LarkPredict"
+APP_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "0.2.0")"
 BUNDLE_ID="${LARK_PREDICT_BUNDLE_ID:-com.oscarchn.lark-predict}"
 INSTALL_APP="$HOME/Applications/$APP_NAME.app"
 BUILD_APP="$ROOT_DIR/build/$APP_NAME.app"
@@ -19,13 +20,19 @@ LOG_DIR="$CONFIG_DIR/logs"
 RESET_TCC="auto"
 SKIP_TESTS=false
 USE_ADHOC=false
-for arg in "$@"; do
-  case "$arg" in
+BUNDLE_ONLY_DIR=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --reset-tcc) RESET_TCC="true" ;;
     --keep-tcc) RESET_TCC="false" ;;
     --skip-tests) SKIP_TESTS=true ;;
     --adhoc) USE_ADHOC=true ;;
+    --bundle-only)
+      shift
+      BUNDLE_ONLY_DIR="${1:?Missing directory for --bundle-only}"
+      ;;
   esac
+  shift
 done
 
 mkdir -p "$CONFIG_DIR" "$LOG_DIR" "$HOME/Applications" "$HOME/.local/bin"
@@ -48,13 +55,17 @@ rm -rf "$ICONSET_DIR" "$BEAR_HEADER_PNG"
 swift -module-cache-path "$CLANG_MODULE_CACHE_PATH" "$ROOT_DIR/scripts/generate_icon.swift" "$ICONSET_DIR" "$BEAR_MASTER" "$BEAR_HEADER_PNG"
 iconutil -c icns "$ICONSET_DIR" -o "$ROOT_DIR/build/LarkPredict.icns"
 
-echo "==> Assembling $BUILD_APP"
+echo "==> Assembling $BUILD_APP (version $APP_VERSION)"
 rm -rf "$BUILD_APP"
 mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources"
 cp "$BIN_PATH" "$BUILD_APP/Contents/MacOS/$APP_NAME"
 cp "$ROOT_DIR/build/LarkPredict.icns" "$BUILD_APP/Contents/Resources/LarkPredict.icns"
 if [[ -f "$BEAR_HEADER_PNG" ]]; then
   cp "$BEAR_HEADER_PNG" "$BUILD_APP/Contents/Resources/LarkPredictBear.png"
+fi
+if [[ -d "$ROOT_DIR/assets/postman-bear" ]]; then
+  mkdir -p "$BUILD_APP/Contents/Resources/PostmanBear"
+  cp "$ROOT_DIR"/assets/postman-bear/bear_*.png "$BUILD_APP/Contents/Resources/PostmanBear/"
 fi
 
 cat > "$BUILD_APP/Contents/Info.plist" <<PLIST_EOF
@@ -70,7 +81,7 @@ cat > "$BUILD_APP/Contents/Info.plist" <<PLIST_EOF
     <key>CFBundleDisplayName</key><string>$APP_NAME</string>
     <key>CFBundleIconFile</key><string>LarkPredict</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleShortVersionString</key><string>$APP_VERSION</string>
     <key>CFBundleVersion</key><string>$(date +%Y%m%d%H%M%S)</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
@@ -110,6 +121,16 @@ else
   codesign --force --deep -s - --identifier "$BUNDLE_ID" "$BUILD_APP"
   codesign --verify --deep --strict "$BUILD_APP"
   NEW_DR="$(codesign -d -r- "$BUILD_APP" 2>&1 | awk '/^designated =>/{print; exit}' || true)"
+fi
+
+if [[ -n "$BUNDLE_ONLY_DIR" ]]; then
+  mkdir -p "$BUNDLE_ONLY_DIR"
+  OUT_APP="$BUNDLE_ONLY_DIR/$APP_NAME.app"
+  rm -rf "$OUT_APP"
+  ditto "$BUILD_APP" "$OUT_APP"
+  rm -rf "$BUILD_APP"
+  echo "==> Exported distributable bundle to $OUT_APP (version $APP_VERSION)"
+  exit 0
 fi
 
 echo "==> Installing to $INSTALL_APP"

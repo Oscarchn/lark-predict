@@ -4,6 +4,7 @@ build/
 *.xcodeproj
 .swiftpm/
 windows-mvp/dist/
+dist-release/
 bin/
 obj/
 docs/strategy-proposals/*.md

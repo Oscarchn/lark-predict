@@ -20,6 +20,7 @@ final class LocalControlServer {
     var onTriggerEvolution: (() -> Void)?
     var onOpenEvolutionCenter: (() -> Void)?
     var onRollbackPolicy: (() -> String?)?
+    var onCheckUpdates: (() -> Void)?
 
     private let port: UInt16
     private var listenFD: Int32 = -1
@@ -193,6 +194,10 @@ final class LocalControlServer {
                 code = "400 Bad Request"
                 bodyData = Data("{\"ok\":false,\"error\":\"rollback_failed\"}".utf8)
             }
+        case ("POST", "/update/check"):
+            DispatchQueue.main.async { [weak self] in self?.onCheckUpdates?() }
+            code = "200 OK"
+            bodyData = Data("{\"ok\":true}".utf8)
         default:
             code = "404 Not Found"
             bodyData = Data("{\"error\":\"not_found\"}".utf8)

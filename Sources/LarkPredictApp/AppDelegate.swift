@@ -10,6 +10,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private var settingsWindow: NSWindow?
     private var evolutionWindow: NSWindow?
+    private let updatePanel = UpdatePanelController()
+    private var availableUpdate: PlatformReleaseInfo?
+    private var availableUpdateIsImportant = false
+    private var isCheckingUpdates = false
+    private var updateCheckTimer: Timer?
+    private var deferredUpdateTask: Task<Void, Never>?
     private let singleInstanceNotification = Notification.Name("com.oscarchn.lark-predict.OpenSettings")
     private let singleInstanceOpenModelNotification = Notification.Name("com.oscarchn.lark-predict.OpenModelSettings")
 
@@ -99,10 +105,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .failure: return nil
             }
         }
+        controlServer.onCheckUpdates = { [weak self] in
+            self?.checkForUpdates(manual: true)
+        }
 
+        setupUpdatePanel()
         setupStatusItem()
         coordinator.start()
         controlServer.start()
+        scheduleBackgroundUpdateChecks()
 
         DistributedNotificationCenter.default().addObserver(
             forName: singleInstanceNotification,
@@ -135,6 +146,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updateCheckTimer?.invalidate()
+        updateCheckTimer = nil
+        deferredUpdateTask?.cancel()
+        updatePanel.hideImmediately()
         controlServer.stop()
         coordinator.stop()
     }
@@ -257,6 +272,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusEntry.target = self
         menu.addItem(statusEntry)
 
+        if let upd = availableUpdate {
+            let updItem = NSMenuItem(
+                title: "✨ 有新版本 v\(upd.version)（点击查看）",
+                action: #selector(presentAvailableUpdateAction),
+                keyEquivalent: ""
+            )
+            updItem.target = self
+            menu.addItem(updItem)
+        }
+
         let whitelistSummary: String
         if st.whitelistOnly {
             if st.allowedChats.isEmpty {
@@ -341,6 +366,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(evolveNowItem)
 
         menu.addItem(.separator())
+
+        let currentVer = UpdateChecker.currentAppVersion()
+        let checkUpdateItem = NSMenuItem(
+            title: isCheckingUpdates ? "正在检查更新…" : "检查更新 (v\(currentVer))…",
+            action: isCheckingUpdates ? nil : #selector(checkUpdatesAction),
+            keyEquivalent: ""
+        )
+        checkUpdateItem.target = self
+        menu.addItem(checkUpdateItem)
 
         let settingsItem = NSMenuItem(title: "偏好设置…", action: #selector(openSettingsAction), keyEquivalent: ",")
         settingsItem.target = self
@@ -447,5 +481,162 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func quitAction() {
         NSApp.terminate(nil)
+    }
+
+    // MARK: - Update Checking & Postman Bear Delivery
+
+    private func setupUpdatePanel() {
+        updatePanel.onOpenDownload = { info in
+            let resolved = UpdateChecker.manifestURL()
+            if let raw = info.preferredWebURLString,
+               UpdateChecker.isAllowedReleaseURL(raw, allowLocalDev: resolved.isLocalDevOverride),
+               let url = URL(string: raw) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        updatePanel.onCopyCommand = { info in
+            let cmd = (info.upgradeCommand?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? UpdateChecker.defaultUpgradeCommand
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(cmd, forType: .string)
+        }
+        updatePanel.onSkipVersion = { [weak self] version in
+            guard let self else { return }
+            self.coordinator.updateConfig { cfg in
+                cfg.skippedUpdateVersion = version
+                cfg.lastNotifiedUpdateVersion = version
+            }
+            self.availableUpdate = nil
+            self.availableUpdateIsImportant = false
+            self.rebuildMenu()
+        }
+        updatePanel.onDismissLater = { [weak self] in
+            guard let self, let upd = self.availableUpdate else { return }
+            self.coordinator.updateConfig { cfg in
+                cfg.lastNotifiedUpdateVersion = upd.version
+            }
+        }
+    }
+
+    private func scheduleBackgroundUpdateChecks() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+            self?.checkForUpdates(manual: false)
+        }
+        updateCheckTimer?.invalidate()
+        updateCheckTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkForUpdates(manual: false)
+            }
+        }
+    }
+
+    @objc private func checkUpdatesAction() {
+        checkForUpdates(manual: true)
+    }
+
+    @objc private func presentAvailableUpdateAction() {
+        guard let info = availableUpdate else {
+            checkForUpdates(manual: true)
+            return
+        }
+        updatePanel.present(
+            info: info,
+            currentVersion: UpdateChecker.currentAppVersion(),
+            isImportant: availableUpdateIsImportant,
+            autoRetreatWhenIgnored: false
+        )
+    }
+
+    func checkForUpdates(manual: Bool) {
+        guard !isCheckingUpdates else { return }
+        isCheckingUpdates = true
+        if manual { rebuildMenu() }
+
+        let currentVer = UpdateChecker.currentAppVersion()
+        let skipped = coordinator.config.skippedUpdateVersion
+        let lastNotified = coordinator.config.lastNotifiedUpdateVersion
+
+        Task { @MainActor [weak self] in
+            let status = await UpdateChecker.fetchLatest(
+                currentVersion: currentVer,
+                skippedVersion: skipped,
+                lastNotifiedVersion: lastNotified,
+                manual: manual
+            )
+            guard let self else { return }
+            self.isCheckingUpdates = false
+
+            switch status {
+            case .updateAvailable(let info, let isImportant, let shouldShow):
+                self.availableUpdate = info
+                self.availableUpdateIsImportant = isImportant
+                self.rebuildMenu()
+                if shouldShow {
+                    self.coordinator.updateConfig { cfg in
+                        cfg.lastNotifiedUpdateVersion = info.version
+                    }
+                    if manual {
+                        self.updatePanel.present(
+                            info: info,
+                            currentVersion: currentVer,
+                            isImportant: isImportant,
+                            autoRetreatWhenIgnored: false
+                        )
+                    } else {
+                        self.presentProactivelyWhenTypingIdle(info: info, currentVersion: currentVer, isImportant: isImportant)
+                    }
+                }
+            case .upToDate, .paused:
+                let versionLabel: String
+                if case .upToDate(let c) = status {
+                    versionLabel = c
+                } else {
+                    versionLabel = currentVer
+                }
+                if manual {
+                    self.showSimpleUpdateAlert(
+                        title: "当前已是最新版本",
+                        message: "你正在使用 LarkPredict v\(versionLabel)，暂时不需要更新。"
+                    )
+                }
+                self.rebuildMenu()
+            case .failed(let message):
+                if manual {
+                    self.showSimpleUpdateAlert(title: "检查更新遇到一点问题", message: message)
+                }
+                self.rebuildMenu()
+            }
+        }
+    }
+
+    private func presentProactivelyWhenTypingIdle(info: PlatformReleaseInfo, currentVersion: String, isImportant: Bool) {
+        deferredUpdateTask?.cancel()
+        deferredUpdateTask = Task { @MainActor [weak self] in
+            for _ in 0..<10 {
+                let idleSec = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+                if idleSec >= 2.0 {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                if Task.isCancelled { return }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.updatePanel.present(
+                info: info,
+                currentVersion: currentVersion,
+                isImportant: isImportant,
+                autoRetreatWhenIgnored: true
+            )
+        }
+    }
+
+    private func showSimpleUpdateAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "知道了")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 }

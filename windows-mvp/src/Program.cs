@@ -22,6 +22,33 @@ namespace LarkPredictWin
     {
         private static ImageSource _cachedHeaderImg;
         private static ImageSource _cachedWinIcon;
+        private static readonly Dictionary<string, ImageSource> _cachedPostmanPoses = new Dictionary<string, ImageSource>(StringComparer.OrdinalIgnoreCase);
+
+        public static ImageSource LoadPostmanPoseImage(string poseKey)
+        {
+            if (string.IsNullOrWhiteSpace(poseKey)) return null;
+            string key = poseKey.Trim().ToLowerInvariant();
+            ImageSource cached;
+            if (_cachedPostmanPoses.TryGetValue(key, out cached)) return cached;
+
+            string cap = char.ToUpperInvariant(key[0]) + (key.Length > 1 ? key.Substring(1) : "");
+            string resName = "LarkPredict.Postman" + cap + ".png";
+            try
+            {
+                using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resName))
+                {
+                    if (stream != null)
+                    {
+                        var frame = BitmapFrame.Create(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                        frame.Freeze();
+                        _cachedPostmanPoses[key] = frame;
+                        return frame;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
 
         public static Icon LoadTrayIcon()
         {
@@ -382,6 +409,53 @@ namespace LarkPredictWin
                 probeBadge.Close();
                 if (!badgeFoldOk) throw new Exception("ChatBadgeWindow collapse state check failed");
 
+                // 8b. UpdateChecker (SemVer, paused, skip, minSupported, URL allowlist, SHA-256 tamper block) + 6 Postman Bear sprites + UpdateWindow
+                SemVer svA, svB, svC, svD;
+                if (!SemVer.TryParse("0.1.0-alpha", out svA) || !SemVer.TryParse("0.1.0", out svB)
+                    || !SemVer.TryParse("v0.2.0", out svC) || !SemVer.TryParse("0.10.0", out svD)
+                    || !(svA.CompareTo(svB) < 0 && svB.CompareTo(svC) < 0 && svC.CompareTo(svD) < 0))
+                    throw new Exception("SemVer ordering check failed");
+
+                if (!UpdateChecker.IsAllowedDownloadUrl("https://github.com/Oscarchn/lark-predict/releases/download/v0.2.1/LarkPredict-Win-v0.2.1.zip", false)
+                    || !UpdateChecker.IsAllowedDownloadUrl("https://objects.githubusercontent.com/test/a.zip", false)
+                    || UpdateChecker.IsAllowedDownloadUrl("http://github.com/Oscarchn/lark-predict/releases/download/v0.2.1/a.zip", false)
+                    || UpdateChecker.IsAllowedDownloadUrl("https://evil.example.com/a.zip", false))
+                    throw new Exception("UpdateChecker URL allowlist check failed");
+
+                var testManifest = UpdateChecker.ParseManifestJson(
+                    "{\"schemaVersion\":1,\"paused\":false,\"windows\":{\"version\":\"0.2.1\",\"minSupportedVersion\":\"0.2.0\",\"notes\":[\"更快\"],\"downloadUrl\":\"https://github.com/Oscarchn/lark-predict/releases/download/v0.2.1/LarkPredict-Win-v0.2.1.zip\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sizeBytes\":300000}}");
+                var evalNorm = UpdateChecker.Evaluate(testManifest, "0.2.0", "", "", false, false);
+                if (evalNorm.Kind != UpdateCheckKind.UpdateAvailable || evalNorm.IsImportant || !evalNorm.ShouldShowProactively)
+                    throw new Exception("UpdateChecker normal eval failed");
+                var evalSkip = UpdateChecker.Evaluate(testManifest, "0.2.0", "0.2.1", "", false, false);
+                if (evalSkip.Kind != UpdateCheckKind.UpToDate)
+                    throw new Exception("UpdateChecker skip suppression failed");
+                var evalImportant = UpdateChecker.Evaluate(testManifest, "0.1.5", "0.2.1", "0.2.1", false, false);
+                if (evalImportant.Kind != UpdateCheckKind.UpdateAvailable || !evalImportant.IsImportant || !evalImportant.ShouldShowProactively)
+                    throw new Exception("UpdateChecker minSupportedVersion bypass failed");
+                testManifest.Paused = true;
+                if (UpdateChecker.Evaluate(testManifest, "0.2.0", "", "", true, false).Kind != UpdateCheckKind.Paused)
+                    throw new Exception("UpdateChecker paused check failed");
+
+                string shaProbe = Path.Combine(AppPaths.DataDir, "_sha_probe.bin");
+                File.WriteAllText(shaProbe, "lark-predict-sha-test", System.Text.Encoding.UTF8);
+                string goodSha = UpdateChecker.ComputeFileSha256Hex(shaProbe);
+                bool shaGoodOk = UpdateChecker.VerifySha256Match(shaProbe, goodSha);
+                bool shaBadBlocked = !UpdateChecker.VerifySha256Match(shaProbe, new string('0', 64));
+                try { File.Delete(shaProbe); } catch { }
+                if (!shaGoodOk || !shaBadBlocked) throw new Exception("UpdateChecker SHA-256 verification failed");
+
+                string[] poseNames = new[] { "peek", "walk", "pull", "offer", "happy", "leave" };
+                foreach (string pn in poseNames)
+                {
+                    if (AppIconHelper.LoadPostmanPoseImage(pn) == null)
+                        throw new Exception("Embedded Postman Bear sprite missing: " + pn);
+                }
+                var probeUpdateWin = new UpdateWindow(() => freshCfg);
+                bool updateUiOk = probeUpdateWin != null && !probeUpdateWin.IsPresenting;
+                probeUpdateWin.Close();
+                if (!updateUiOk) throw new Exception("UpdateWindow instantiation failed");
+
                 // 9. Live UIA reader + bubble speaker classification check
                 var reader = new FeishuUiaReader();
                 reader.EnsureInitialized();
@@ -416,7 +490,7 @@ namespace LarkPredictWin
 
                 string report = "SELF_TEST_OK version=" + AppMeta.Version
                     + " flavor=" + AppMeta.BuildFlavor.Replace(" ", "_")
-                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true autoSendGuard=true uia=" + liveInfo;
+                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true postmanSprites6=true updateUi=true autoSendGuard=true uia=" + liveInfo;
                 File.WriteAllText(Path.Combine(AppPaths.DataDir, "self-test.txt"), report, System.Text.Encoding.UTF8);
                 AppLog.Info(report);
                 return 0;
@@ -446,8 +520,18 @@ namespace LarkPredictWin
         private readonly ChatQuietTracker _quietTracker = new ChatQuietTracker();
         private readonly OverlayWindow _overlay;
         private readonly ChatBadgeWindow _badge;
+        private readonly UpdateWindow _updateWin;
         private readonly GlobalInputHook _hook;
         private readonly NotifyIcon _tray;
+
+        private PlatformReleaseInfo _availableUpdate;
+        private bool _availableUpdateIsImportant;
+        private bool _availableUpdateAllowLocal;
+        private bool _isCheckingUpdates;
+        private DispatcherTimer _updateInitialTimer;
+        private DispatcherTimer _updatePeriodicTimer;
+        private DispatcherTimer _updateDeferredTimer;
+        private int _deferredUpdateRetries;
 
         private AppConfig _cfg;
         private StrategyPolicy _policy;
@@ -534,6 +618,7 @@ namespace LarkPredictWin
             _cachedPendingProposals = CountPendingProposals();
             _overlay = new OverlayWindow();
             _badge = new ChatBadgeWindow();
+            _updateWin = new UpdateWindow(() => _cfg);
             _hook = new GlobalInputHook(ui);
             _tray = new NotifyIcon
             {
@@ -560,6 +645,30 @@ namespace LarkPredictWin
             _badge.OnManualTriggerClicked += () => TriggerPrediction(true);
             _badge.OnOpenEvolutionClicked += OpenEvolutionCenter;
             _badge.OnOpenSettingsClicked += OpenSetupWindow;
+
+            _updateWin.OnSkipVersion += skippedVer =>
+            {
+                _cfg.SkippedUpdateVersion = skippedVer ?? "";
+                _cfg.LastNotifiedUpdateVersion = skippedVer ?? "";
+                ConfigStore.Save(_cfg);
+                _availableUpdate = null;
+                _availableUpdateIsImportant = false;
+                RebuildTrayMenu();
+            };
+            _updateWin.OnDismissLater += () =>
+            {
+                if (_availableUpdate != null)
+                {
+                    _cfg.LastNotifiedUpdateVersion = _availableUpdate.Version ?? "";
+                    ConfigStore.Save(_cfg);
+                }
+            };
+            _updateWin.OnRequestShutdownForSwap += () =>
+            {
+                AppLog.Info("Exiting gracefully for Windows hot-swap update.");
+                Dispose();
+                System.Windows.Application.Current.Shutdown();
+            };
 
             _hook.OnAdoptIndex += (idx, shift) => AdoptSuggestion(idx, shift);
             _hook.OnAcceptContinuation += AcceptContinuation;
@@ -659,6 +768,10 @@ namespace LarkPredictWin
                     _hook.SuggestionCount = 0;
                 }
             };
+
+            // Clean up any leftover .bak or old staged update folders from previous successful self-update
+            UpdateChecker.CleanupPreviousBackup();
+            StartBackgroundUpdateChecks();
 
             // Warm lark-cli owner identity quietly in background if enabled (never blocks startup)
             if (_cfg.LarkCliEnabled)
@@ -2381,10 +2494,17 @@ namespace LarkPredictWin
                 || string.Equals(_cfg.ProviderId, "custom", StringComparison.OrdinalIgnoreCase);
 
             string statusText = _cfg.MockMode
-                ? "LarkPredict v0.1 · 演示模式 (0 Token)"
-                : (hasKey ? ("LarkPredict · " + _cfg.Model + " (v" + _policy.Version + ")") : "LarkPredict · 尚未配置 API Key");
+                ? ("LarkPredict v" + AppMeta.Version + " · 演示模式 (0 Token)")
+                : (hasKey ? ("LarkPredict v" + AppMeta.Version + " · " + _cfg.Model + " (策略 v" + _policy.Version + ")") : ("LarkPredict v" + AppMeta.Version + " · 尚未配置 API Key"));
 
             menu.Items.Add(new ToolStripMenuItem(statusText) { Enabled = false });
+
+            if (_availableUpdate != null)
+            {
+                var updItem = new ToolStripMenuItem("✨ 有新版本 v" + _availableUpdate.Version + "（点击查看）");
+                updItem.Click += (s, e) => PresentAvailableUpdate(false);
+                menu.Items.Add(updItem);
+            }
             menu.Items.Add(new ToolStripSeparator());
 
             if (!string.IsNullOrEmpty(_lastChatName))
@@ -2474,6 +2594,15 @@ namespace LarkPredictWin
             logItem.Click += (s, e) => { try { Process.Start("notepad.exe", AppPaths.LogPath); } catch { } };
             menu.Items.Add(logItem);
 
+            var checkUpdateItem = new ToolStripMenuItem(_isCheckingUpdates
+                ? "正在检查更新…"
+                : ("检查更新 (v" + UpdateChecker.CurrentVersion + ")..."))
+            {
+                Enabled = !_isCheckingUpdates
+            };
+            checkUpdateItem.Click += (s, e) => CheckForUpdates(true);
+            menu.Items.Add(checkUpdateItem);
+
             menu.Items.Add(new ToolStripSeparator());
 
             var exitItem = new ToolStripMenuItem("退出 LarkPredict");
@@ -2487,6 +2616,134 @@ namespace LarkPredictWin
             _tray.ContextMenuStrip = menu;
         }
 
+        private void StartBackgroundUpdateChecks()
+        {
+            _updateInitialTimer = new DispatcherTimer(DispatcherPriority.Background, _ui)
+            {
+                Interval = TimeSpan.FromSeconds(15)
+            };
+            _updateInitialTimer.Tick += (s, e) =>
+            {
+                _updateInitialTimer.Stop();
+                CheckForUpdates(false);
+            };
+            _updateInitialTimer.Start();
+
+            _updatePeriodicTimer = new DispatcherTimer(DispatcherPriority.Background, _ui)
+            {
+                Interval = TimeSpan.FromHours(6)
+            };
+            _updatePeriodicTimer.Tick += (s, e) => CheckForUpdates(false);
+            _updatePeriodicTimer.Start();
+        }
+
+        private void CheckForUpdates(bool manual)
+        {
+            if (_isCheckingUpdates) return;
+            _isCheckingUpdates = true;
+            if (manual) RebuildTrayMenu();
+
+            var cfgSnapshot = _cfg;
+            Task.Run(async () =>
+            {
+                var res = await UpdateChecker.FetchLatestAsync(cfgSnapshot, manual, CancellationToken.None).ConfigureAwait(false);
+                PostUi(() => HandleUpdateCheckResult(res, manual));
+            });
+        }
+
+        private void HandleUpdateCheckResult(UpdateCheckResult res, bool manual)
+        {
+            _isCheckingUpdates = false;
+            if (res == null)
+            {
+                RebuildTrayMenu();
+                return;
+            }
+
+            if (res.Kind == UpdateCheckKind.UpdateAvailable && res.Release != null)
+            {
+                _availableUpdate = res.Release;
+                _availableUpdateIsImportant = res.IsImportant;
+                _availableUpdateAllowLocal = res.AllowLocalDev;
+                RebuildTrayMenu();
+
+                if (res.ShouldShowProactively)
+                {
+                    _cfg.LastNotifiedUpdateVersion = res.Release.Version ?? "";
+                    ConfigStore.Save(_cfg);
+
+                    if (manual)
+                    {
+                        PresentAvailableUpdate(false);
+                    }
+                    else
+                    {
+                        ScheduleProactiveUpdateWhenIdle();
+                    }
+                }
+                return;
+            }
+
+            RebuildTrayMenu();
+            if (manual)
+            {
+                if (res.Kind == UpdateCheckKind.UpToDate || res.Kind == UpdateCheckKind.Paused)
+                {
+                    System.Windows.MessageBox.Show(
+                        "你正在使用 LarkPredict v" + res.CurrentVersion + "，暂时不需要更新。",
+                        "当前已是最新版本",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show(
+                        string.IsNullOrWhiteSpace(res.FriendlyMessage) ? "暂时连不上网络，请稍后再试。" : res.FriendlyMessage,
+                        "检查更新遇到一点问题",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                }
+            }
+        }
+
+        private void ScheduleProactiveUpdateWhenIdle()
+        {
+            if (_updateDeferredTimer != null) _updateDeferredTimer.Stop();
+            _deferredUpdateRetries = 0;
+
+            if ((DateTime.UtcNow - _lastTypingKeyUtc).TotalSeconds >= 2.0 && !_isOnboardingOpen)
+            {
+                PresentAvailableUpdate(true);
+                return;
+            }
+
+            _updateDeferredTimer = new DispatcherTimer(DispatcherPriority.Background, _ui)
+            {
+                Interval = TimeSpan.FromSeconds(6)
+            };
+            _updateDeferredTimer.Tick += (s, e) =>
+            {
+                _deferredUpdateRetries++;
+                if (((DateTime.UtcNow - _lastTypingKeyUtc).TotalSeconds >= 2.0 && !_isOnboardingOpen) || _deferredUpdateRetries >= 10)
+                {
+                    _updateDeferredTimer.Stop();
+                    PresentAvailableUpdate(true);
+                }
+            };
+            _updateDeferredTimer.Start();
+        }
+
+        private void PresentAvailableUpdate(bool autoRetreatWhenIgnored)
+        {
+            if (_availableUpdate == null) return;
+            _updateWin.PresentUpdate(
+                _availableUpdate,
+                UpdateChecker.CurrentVersion,
+                _availableUpdateIsImportant,
+                _availableUpdateAllowLocal,
+                autoRetreatWhenIgnored);
+        }
+
         public void Dispose()
         {
             _running = false;
@@ -2495,6 +2752,9 @@ namespace LarkPredictWin
             if (_reconcileTimer != null) _reconcileTimer.Stop();
             if (_typingPauseTimer != null) _typingPauseTimer.Stop();
             if (_reactionFeedbackTimer != null) _reactionFeedbackTimer.Stop();
+            if (_updateInitialTimer != null) _updateInitialTimer.Stop();
+            if (_updatePeriodicTimer != null) _updatePeriodicTimer.Stop();
+            if (_updateDeferredTimer != null) _updateDeferredTimer.Stop();
             CancelPendingPrediction();
             CancelTypingContinuation();
             _hook.Dispose();
@@ -2502,6 +2762,8 @@ namespace LarkPredictWin
             _overlay.Close();
             _badge.HideBadge();
             _badge.Close();
+            _updateWin.HideImmediately();
+            _updateWin.Close();
             _tray.Visible = false;
             _tray.Dispose();
         }
