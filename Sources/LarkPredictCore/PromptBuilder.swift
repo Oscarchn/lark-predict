@@ -219,14 +219,32 @@ public enum PromptBuilder {
     }
 
     public static func buildContinuationSystemInstruction(owner: OwnerProfile) -> String {
+        buildContinuationSystemInstruction(owner: owner, styleSamples: [], chatToneNote: nil)
+    }
+
+    public static func buildContinuationSystemInstruction(
+        owner: OwnerProfile,
+        styleSamples: [String],
+        chatToneNote: String? = nil
+    ) -> String {
         let name = owner.selfName.isEmpty ? "用户本人" : owner.selfName
-        return [
+        let cleanSamples = PromptPolicy.cleanStringList(styleSamples, limit: 6, maxLen: 50)
+        var lines: [String] = [
             "你是一个极简输入续写助手，帮 \(name) 在飞书输入框中顺畅补完半句话。",
+        ]
+        if !cleanSamples.isEmpty {
+            lines.append("本人常用口吻参考：\(cleanSamples.joined(separator: " / "))")
+        }
+        if let note = chatToneNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            lines.append("当前会话语气备注：\(note)")
+        }
+        lines.append(contentsOf: [
             "规则：",
             "1. 只输出需要追加在已输入草稿**后面**的续写片段，绝不重复用户已经打出来的字。",
             "2. 续写长度控制在 20 个字以内，口语自然，无标点冗余或大模型套话。",
             "3. 如果草稿已经很完整不需要续写，返回空字符串。",
-        ].joined(separator: "\n")
+        ])
+        return lines.joined(separator: "\n")
     }
 
     public static func buildContinuationUserPrompt(

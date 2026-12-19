@@ -67,6 +67,7 @@ public actor ContextProvider {
     private let chatIdCacheURL: URL
 
     private var chatIdCache: [String: (chatId: String, chatType: String)] = [:]
+    private var chatIdMissCache: [String: TimeInterval] = [:]
     private var p2pCache: [(chatId: String, name: String)] = []
     private var p2pCacheTime: TimeInterval = 0
     private var lastNonThreadChat: (chatId: String, chatName: String, chatType: String, updatedAt: TimeInterval)? = nil
@@ -181,8 +182,22 @@ public actor ContextProvider {
         }
     }
 
+    public static let chatIdMissTTLSeconds: TimeInterval = 120.0
+
+    public static func shouldSkipNegativeCachedMiss(
+        missedAt: TimeInterval?,
+        now: TimeInterval,
+        ttl: TimeInterval = chatIdMissTTLSeconds,
+        forceRefresh: Bool
+    ) -> Bool {
+        guard !forceRefresh, let missedAt else { return false }
+        let age = now - missedAt
+        return age >= 0 && age < ttl
+    }
+
     /// Pre-warms `chatIdCache` for whitelisted chat names & recently active P2P chats so switching chats skips serial lookups.
     public func warmChatIdCache(for chatNames: [String]) async {
+        chatIdMissCache.removeAll()
         var dirty = false
         let now = Date().timeIntervalSince1970
         if p2pCache.isEmpty || (now - p2pCacheTime > 300) {
@@ -299,6 +314,8 @@ public actor ContextProvider {
     }
 
     /// Direct message fetch used for 90s ground-truth telemetry reconciliation (supports both chats and Feishu threads).
+    /// Always skips reaction hydration (`includeReactions: false`) because per-message reactions on the incoming message
+    /// are queried separately via `fetchMessageReactionsDirect`.
     public func fetchRecentMessagesDirect(
         chatId: String,
         threadId: String? = nil,
@@ -309,7 +326,8 @@ public actor ContextProvider {
             return (try? await larkCLI.fetchThreadMessages(
                 threadId: cleanThread,
                 limit: limit,
-                ownerSelfId: ownerProfile.selfId
+                ownerSelfId: ownerProfile.selfId,
+                includeReactions: false
             )) ?? []
         }
         guard !chatId.isEmpty,
@@ -326,7 +344,8 @@ public actor ContextProvider {
         return (try? await larkCLI.fetchChatMessages(
             chatId: chatId,
             limit: limit,
-            ownerSelfId: ownerProfile.selfId
+            ownerSelfId: ownerProfile.selfId,
+            includeReactions: false
         )) ?? sql.messages
     }
 
@@ -354,7 +373,8 @@ public actor ContextProvider {
     public func resolveContext(
         axSnapshot: AXChatSnapshot,
         forceRefresh: Bool = false,
-        messageLimit: Int = 15
+        messageLimit: Int = 15,
+        includeReactions: Bool = true
     ) async -> ResolvedChatContext {
         let clampedLimit = min(30, max(5, messageLimit))
         let chatName = axSnapshot.chatName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -363,7 +383,8 @@ public actor ContextProvider {
             return await resolveThreadContext(
                 axSnapshot: axSnapshot,
                 forceRefresh: forceRefresh,
-                messageLimit: clampedLimit
+                messageLimit: clampedLimit,
+                includeReactions: includeReactions
             )
         }
 
@@ -374,7 +395,7 @@ public actor ContextProvider {
         var usedAXFallback = false
 
         if !chatName.isEmpty {
-            resolvedChatId = await resolveChatId(chatName: chatName) ?? ""
+            resolvedChatId = await resolveChatId(chatName: chatName, forceRefresh: forceRefresh) ?? ""
             resolvedChatType = chatIdCache[chatName]?.chatType ?? "unknown"
             if resolvedChatId.hasPrefix("oc_") {
                 lastNonThreadChat = (resolvedChatId, chatName, resolvedChatType, Date().timeIntervalSince1970)
@@ -395,7 +416,8 @@ public actor ContextProvider {
                     let liveMessages = try await larkCLI.fetchChatMessages(
                         chatId: resolvedChatId,
                         limit: clampedLimit,
-                        ownerSelfId: ownerProfile.selfId
+                        ownerSelfId: ownerProfile.selfId,
+                        includeReactions: includeReactions
                     )
                     if !liveMessages.isEmpty {
                         messages = liveMessages
@@ -539,7 +561,8 @@ public actor ContextProvider {
     private func resolveThreadContext(
         axSnapshot: AXChatSnapshot,
         forceRefresh: Bool,
-        messageLimit: Int
+        messageLimit: Int,
+        includeReactions: Bool = true
     ) async -> ResolvedChatContext {
         let cleanedAXLines = AXTextCleaner.filterRealMessageLines(axSnapshot.visibleMessages, chatName: axSnapshot.chatName)
         var parentChatName = axSnapshot.parentChatName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -549,7 +572,7 @@ public actor ContextProvider {
         var sourceParts: [String] = []
 
         if !parentChatName.isEmpty && !AXTextCleaner.isThreadHeaderTitle(parentChatName) {
-            parentChatId = await resolveChatId(chatName: parentChatName) ?? ""
+            parentChatId = await resolveChatId(chatName: parentChatName, forceRefresh: forceRefresh) ?? ""
             if let cachedRef = chatIdCache[parentChatName] {
                 parentChatType = cachedRef.chatType
             }
@@ -649,7 +672,8 @@ public actor ContextProvider {
                 let threadMsgs = try await larkCLI.fetchThreadMessages(
                     threadId: resolvedThreadId,
                     limit: messageLimit,
-                    ownerSelfId: ownerProfile.selfId
+                    ownerSelfId: ownerProfile.selfId,
+                    includeReactions: includeReactions
                 )
                 if !threadMsgs.isEmpty {
                     messages = threadMsgs
@@ -817,21 +841,25 @@ public actor ContextProvider {
         return false
     }
 
-    private func resolveChatId(chatName: String) async -> String? {
+    private func resolveChatId(chatName: String, forceRefresh: Bool = false) async -> String? {
         if let cached = chatIdCache[chatName] {
             if !(cached.chatType == "p2p" && Self.looksLikeMultiPersonGroupName(chatName)) {
                 return cached.chatId
             }
             chatIdCache.removeValue(forKey: chatName)
         }
+        let now = Date().timeIntervalSince1970
+        if Self.shouldSkipNegativeCachedMiss(missedAt: chatIdMissCache[chatName], now: now, forceRefresh: forceRefresh) {
+            return nil
+        }
         if let sqlHit = sqliteReader.lookupChat(byName: chatName) {
             chatIdCache[chatName] = sqlHit
+            chatIdMissCache.removeValue(forKey: chatName)
             saveChatIdCacheToDisk()
             return sqlHit.chatId
         }
 
         let isMultiPerson = Self.looksLikeMultiPersonGroupName(chatName)
-        let now = Date().timeIntervalSince1970
         let needP2PRefresh = !isMultiPerson && (p2pCache.isEmpty || (now - p2pCacheTime > 120))
         async let groupTask = try? larkCLI.searchGroupChat(query: chatName)
         async let p2pTask: [(chatId: String, name: String)]? = needP2PRefresh
@@ -850,6 +878,7 @@ public actor ContextProvider {
                 guard !cleanName.isEmpty, !item.chatId.isEmpty else { continue }
                 if chatIdCache[cleanName] == nil {
                     chatIdCache[cleanName] = (item.chatId, "p2p")
+                    chatIdMissCache.removeValue(forKey: cleanName)
                     dirty = true
                 }
             }
@@ -857,6 +886,7 @@ public actor ContextProvider {
 
         if let groupHit {
             chatIdCache[chatName] = (groupHit.chatId, "group")
+            chatIdMissCache.removeValue(forKey: chatName)
             saveChatIdCacheToDisk()
             return groupHit.chatId
         }
@@ -864,12 +894,14 @@ public actor ContextProvider {
         if !isMultiPerson {
             if let p2pMatch = p2pCache.first(where: { Self.isExactP2PNameMatch(chatName: chatName, candidateName: $0.name) }) {
                 chatIdCache[chatName] = (p2pMatch.chatId, "p2p")
+                chatIdMissCache.removeValue(forKey: chatName)
                 saveChatIdCacheToDisk()
                 return p2pMatch.chatId
             }
             // Direct contact lookup fallback: resolves any chatted colleague's `p2p_chat_id` even beyond top-100 active DMs
             if let contactHit = try? await larkCLI.searchP2PChatByUserName(query: chatName) {
                 chatIdCache[chatName] = (contactHit.chatId, "p2p")
+                chatIdMissCache.removeValue(forKey: chatName)
                 saveChatIdCacheToDisk()
                 return contactHit.chatId
             }
@@ -877,6 +909,11 @@ public actor ContextProvider {
 
         if dirty {
             saveChatIdCacheToDisk()
+        }
+        chatIdMissCache[chatName] = Date().timeIntervalSince1970
+        if chatIdMissCache.count > 128 {
+            let expireBefore = Date().timeIntervalSince1970 - Self.chatIdMissTTLSeconds
+            chatIdMissCache = chatIdMissCache.filter { $0.value >= expireBefore }
         }
         AppLog.error("ContextProvider resolveChatId miss chatNameLen=\(chatName.count) multiPerson=\(isMultiPerson)")
         return nil

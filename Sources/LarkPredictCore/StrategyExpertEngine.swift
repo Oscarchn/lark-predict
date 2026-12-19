@@ -499,7 +499,8 @@ public enum StrategyExpertEngine {
             "",
             "严格边界与纪律：",
             "- 群和话题自动安静：quietModeEnabled（全局开关，单会话可关闭），quietAfterDismisses（连续关闭 1–5 次）、quietAfterIgnores（连续无视 2–10 次），安静期间仅被 @ 才自动弹，最长 12 小时。",
-            "- 噪声与长文隔离原则：超过 40 字/多行/带链接的长文已归入 `longFormOutOfScope`/`assistedSeed`；纯表情包/图片已归入 `nonTextOutOfScope`/`selectedThenAbandoned`；90 秒对答案错位已由 `gemini-decision-1` 隔离至 `reconcileMismatch`。短句药丸聚焦 8~35 字以内的“快回短句”，**绝对不要**为了迎合长文把 `maxReplyChars` 调高超过 35，也不要把已隔离的噪点当成短句未命中。",
+            "- 噪声与长文隔离原则：超过 40 字/多行/带链接的长文已归入 `longFormOutOfScope`/`assistedSeed`；纯表情包/图片已归入 `nonTextOutOfScope`；点选填框后清空草稿弃用或改发非文本归入 `selectedThenAbandoned`；90 秒对答案错位已由 `gemini-decision-1` 隔离至 `reconcileMismatch`。短句药丸聚焦 8~35 字以内的“快回短句”，**绝对不要**为了迎合长文把 `maxReplyChars` 调高超过 35，也不要把已隔离的噪点当成短句未命中。",
+            "- 全链路耗时分段透明：遥测已提供均值总延迟及分段均值（上下文拉取 / 视觉截图 / 文本模型 / 表情轨），定位响应慢或打扰原因时请据此区分瓶颈。",
             "- 语义判卷归因利用：短句错题已附带 `gemini-decision-1` 给出的语义分（0–3）与归因标签（如 `wrong_direction_or_decision` 决策猜反、`missing_external_fact` 缺外部事实），请优先针对 `wrong_direction_or_decision` 调优 Prompt 方向与口吻，避免因为 `missing_external_fact`（聊天记录里本来没有的外部事实）盲目大改策略。",
             "- 表情表态（Reaction Droplet）自进化原则：",
             "  - 当前系统采用「182 官方全量识别跟队 + 42 精选互斥池（工作群 28 / 私聊 42）」，且默认 `alwaysShowReactions=true`（所有符合条件的非本人来信均展示匹配度最高的 Top-2 表情水滴）。当 `alwaysShowReactions=true` 时，重点通过调整 `preferredReactionEmojis`（最多 16 项）、单会话 `perChatOverrides.preferredEmojis` 与 `reactionTriggerHints` 来优化排序偏好，不必试图调高阈值压低水滴出现率。",
@@ -555,6 +556,13 @@ public enum StrategyExpertEngine {
             .map { "\($0.key)(\(FeishuReactionCatalog.glyph(for: $0.key)))x\($0.value)" }
             .joined(separator: ", ")
 
+        var stageParts: [String] = []
+        if summary.avgContextMs > 0 { stageParts.append("上下文 \(summary.avgContextMs)ms") }
+        if summary.avgVisualMs > 0 { stageParts.append("截图 \(summary.avgVisualMs)ms") }
+        if summary.avgLlmMs > 0 { stageParts.append("文本模型 \(summary.avgLlmMs)ms") }
+        if summary.avgReactionMs > 0 { stageParts.append("表情轨 \(summary.avgReactionMs)ms") }
+        let stageBreakdownSuffix = stageParts.isEmpty ? "" : "｜分段：" + stageParts.joined(separator: " / ")
+
         var lines: [String] = [
             "触发原因：\(triggerReason)",
             "使用者角色：\(owner.selfName.isEmpty ? "用户本人" : owner.selfName) | 背景：\(owner.ownerContext.isEmpty ? "办公高频沟通" : owner.ownerContext)",
@@ -575,11 +583,11 @@ public enum StrategyExpertEngine {
             "- perChatOverrides 数量: \(policy.perChatOverrides.count)\(policy.perChatOverrides.isEmpty ? "" : " (" + policy.perChatOverrides.map { "\($0.key):\($0.value.chatName)" }.sorted().prefix(8).joined(separator: ", ") + ")")",
             "",
             "二、近 14 天遥测指标（短句域内精确对齐，长文已单独隔离）：",
-            "- 总展示次数: \(summary.totalShown)（已核对 \(summary.reconciledTotal)，待核对 \(summary.pendingCount)，均值延迟 \(summary.avgLatencyMs)ms）",
+            "- 总展示次数: \(summary.totalShown)（已核对 \(summary.reconciledTotal)，待核对 \(summary.pendingCount)，均值延迟 \(summary.avgLatencyMs)ms\(stageBreakdownSuffix)）",
             "- 域内短句样本（<=40字/单行/无链接）: \(summary.inScopeReplyCount)（exactHit=\(summary.exactHits), editedHit=\(summary.editedHits), shortMiss=\(summary.shortMisses)）",
             "- 短句综合命中率: \(hitPct)% | 药丸总采纳率（含长文起手种子与表态）: \(adoptPct)% | 主动关闭率: \(dismissPct)%",
             "- 长文（小作文）隔离桶: 独立长文 \(summary.longFormOutOfScope) 条，药丸起手转长文 \(summary.assistedSeeds) 条（长文占比 \(longPct)%）",
-            "- 噪点隔离桶（Decision 1 语义判卷）: 纯表情包/非文本 \(summary.nonTextOutOfScopeCount) 条，点选后改发非文本 \(summary.selectedThenAbandonedCount) 条，对答案时间戳错位 \(summary.reconcileMismatchCount) 条",
+            "- 噪点隔离桶（Decision 1 语义判卷）: 纯表情包/非文本 \(summary.nonTextOutOfScopeCount) 条，点选后清空草稿/改发非文本 \(summary.selectedThenAbandonedCount) 条，对答案时间戳错位 \(summary.reconcileMismatchCount) 条",
             "- 表情表态（Reaction）遥测: 展示水滴 \(summary.reactionShownCount) 次，表态命中 \(summary.reactionHits)（采纳率 \(reactAdoptPct)%），3s 撤销 \(summary.reactionUndoneCount)，未出表情但用户手点漏召回 \(summary.reactionMissedOpportunities)，表情选错 \(summary.reactionWrongEmojis)",
             "- 用户实际使用表情分布: \(emojiHistText.isEmpty ? "暂无" : emojiHistText)",
         ]

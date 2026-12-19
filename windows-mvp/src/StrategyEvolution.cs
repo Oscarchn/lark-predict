@@ -193,6 +193,145 @@ namespace LarkPredictWin
         }
     }
 
+    /// <summary>
+    /// Adaptive burst-debounce policy (ENG-002), aligned 1:1 with macOS BurstDebouncePolicy:
+    /// chat switch = 0ms, P2P or @mention = 200ms (550ms in flight), group burst = 1200ms (1500ms in flight).
+    /// </summary>
+    public static class BurstDebouncePolicy
+    {
+        public const int P2pIdleDelayMs = 200;
+        public const int P2pInFlightDelayMs = 550;
+        public const int GroupBurstIdleDelayMs = 1200;
+        public const int GroupBurstInFlightDelayMs = 1500;
+
+        public static int DelayMilliseconds(bool isChatSwitch, string chatType, bool isOwnerMentioned, bool isPredictionInFlight)
+        {
+            if (isChatSwitch) return 0;
+            if (FeishuReactionCatalog.IsCasualChatType(chatType) || isOwnerMentioned)
+            {
+                return isPredictionInFlight ? P2pInFlightDelayMs : P2pIdleDelayMs;
+            }
+            return isPredictionInFlight ? GroupBurstInFlightDelayMs : GroupBurstIdleDelayMs;
+        }
+    }
+
+    public enum DraftAdoptionTransition
+    {
+        StayTracking,
+        LikelySent,
+        Abandoned,
+        Cleared,
+        Expired
+    }
+
+    /// <summary>
+    /// Tracks fill-mode pill adoptions (ER-2026-03) to distinguish user Enter-send from draft-clear abandonment.
+    /// Switching chats stops active tracking without marking abandoned because Feishu preserves drafts per chat.
+    /// </summary>
+    public sealed class DraftAdoptionTracker
+    {
+        public const double MinPasteGraceSeconds = 0.35;
+        public const double EnterSendWindowSeconds = 2.5;
+        public const double PasteAppearTimeoutSeconds = 3.0;
+        public const double MaxTrackingWindowSeconds = 180.0;
+
+        private string _eventId = "";
+        private string _chatKey = "";
+        private DateTime _pastedAtUtc = DateTime.MinValue;
+        private bool _sawDraftNonEmpty;
+        private DateTime? _enterPressedAtUtc;
+
+        public string ActiveEventId { get { return _eventId; } }
+
+        public void BeginTracking(string eventId, string chatKey, string pastedText, DateTime? nowUtc = null)
+        {
+            string cleanId = (eventId ?? "").Trim();
+            string cleanChat = (chatKey ?? "").Trim();
+            string cleanText = (pastedText ?? "").Trim();
+            if (cleanId.Length == 0 || cleanChat.Length == 0 || cleanText.Length == 0)
+            {
+                Reset();
+                return;
+            }
+            _eventId = cleanId;
+            _chatKey = cleanChat;
+            _pastedAtUtc = nowUtc ?? DateTime.UtcNow;
+            _sawDraftNonEmpty = false;
+            _enterPressedAtUtc = null;
+        }
+
+        public void NoteEnterPressed(string chatKey = "", DateTime? nowUtc = null)
+        {
+            if (string.IsNullOrEmpty(_eventId)) return;
+            string cleanChat = (chatKey ?? "").Trim();
+            if (cleanChat.Length > 0 && !string.Equals(cleanChat, _chatKey, StringComparison.Ordinal)) return;
+            _enterPressedAtUtc = nowUtc ?? DateTime.UtcNow;
+        }
+
+        public DraftAdoptionTransition ObserveDraft(string draftText, string chatKey, out string affectedEventId, DateTime? nowUtc = null)
+        {
+            affectedEventId = "";
+            if (string.IsNullOrEmpty(_eventId)) return DraftAdoptionTransition.StayTracking;
+
+            DateTime now = nowUtc ?? DateTime.UtcNow;
+            string cleanChat = (chatKey ?? "").Trim();
+            if (cleanChat.Length > 0 && !string.Equals(cleanChat, _chatKey, StringComparison.Ordinal))
+            {
+                Reset();
+                return DraftAdoptionTransition.Cleared;
+            }
+
+            double elapsedSincePaste = (now - _pastedAtUtc).TotalSeconds;
+            if (elapsedSincePaste > MaxTrackingWindowSeconds)
+            {
+                Reset();
+                return DraftAdoptionTransition.Expired;
+            }
+
+            string cleanDraft = (draftText ?? "").Trim();
+            if (cleanDraft.Length > 0)
+            {
+                _sawDraftNonEmpty = true;
+                if (_enterPressedAtUtc.HasValue && (now - _enterPressedAtUtc.Value).TotalSeconds > EnterSendWindowSeconds)
+                {
+                    _enterPressedAtUtc = null;
+                }
+                return DraftAdoptionTransition.StayTracking;
+            }
+
+            if (_enterPressedAtUtc.HasValue && (now - _enterPressedAtUtc.Value).TotalSeconds <= EnterSendWindowSeconds)
+            {
+                affectedEventId = _eventId;
+                Reset();
+                return DraftAdoptionTransition.LikelySent;
+            }
+
+            if (_sawDraftNonEmpty && elapsedSincePaste >= MinPasteGraceSeconds)
+            {
+                affectedEventId = _eventId;
+                Reset();
+                return DraftAdoptionTransition.Abandoned;
+            }
+
+            if (!_sawDraftNonEmpty && elapsedSincePaste > PasteAppearTimeoutSeconds)
+            {
+                Reset();
+                return DraftAdoptionTransition.Expired;
+            }
+
+            return DraftAdoptionTransition.StayTracking;
+        }
+
+        public void Reset()
+        {
+            _eventId = "";
+            _chatKey = "";
+            _pastedAtUtc = DateTime.MinValue;
+            _sawDraftNonEmpty = false;
+            _enterPressedAtUtc = null;
+        }
+    }
+
     public sealed class ChatPolicyOverride
     {
         public string ChatName { get; set; }
@@ -975,7 +1114,7 @@ namespace LarkPredictWin
 
             if (IsNonTextPlaceholder(actual))
             {
-                return chosen.Length > 0 ? "selected_unverified" : "non_text_isolated";
+                return chosen.Length > 0 ? "selected_then_abandoned" : "non_text_isolated";
             }
 
             bool isLong = IsLongForm(actual);
@@ -1051,8 +1190,12 @@ namespace LarkPredictWin
         public bool Reconciled { get; set; }
         public string ActualSentText { get; set; }
         public string ActualSentKey { get; set; }
-        public string Outcome { get; set; } // pending | exact_hit | edited_hit | assisted_seed | reaction_hit | short_miss | long_form_isolated | non_text_isolated | selected_unverified | dismissed_noise | silent_ignore | superseded
+        public string Outcome { get; set; } // pending | exact_hit | edited_hit | assisted_seed | reaction_hit | short_miss | long_form_isolated | non_text_isolated | selected_then_abandoned | selected_unverified | dismissed_noise | silent_ignore | superseded
         public long LatencyMs { get; set; }
+        public long ContextMs { get; set; }
+        public long VisualMs { get; set; }
+        public long LlmMs { get; set; }
+        public long ReactionMs { get; set; }
         public bool UsedVisual { get; set; }
         public string ModelName { get; set; }
 
@@ -1141,8 +1284,14 @@ namespace LarkPredictWin
         public int ReactionShownCount { get; set; }
         public int ShortMissCount { get; set; }
         public int LongFormIsolatedCount { get; set; }
+        public int SelectedAbandonedCount { get; set; }
         public int SelectedUnverifiedCount { get; set; }
         public int NoiseCount { get; set; }
+        public long AvgLatencyMs { get; set; }
+        public long AvgContextMs { get; set; }
+        public long AvgVisualMs { get; set; }
+        public long AvgLlmMs { get; set; }
+        public long AvgReactionMs { get; set; }
         public double ShortReplyHitRate { get; set; }
         public double ZeroEditHitRate { get; set; }
         public double AdoptionRate { get; set; }
@@ -1273,7 +1422,11 @@ namespace LarkPredictWin
             string modelName = "",
             string chatId = "",
             string chatType = "group",
-            string lastIncomingMsgId = "")
+            string lastIncomingMsgId = "",
+            long contextMs = 0,
+            long visualMs = 0,
+            long llmMs = 0,
+            long reactionMs = 0)
         {
             lock (_lock)
             {
@@ -1292,6 +1445,10 @@ namespace LarkPredictWin
                     {
                         existing.ReshowCount++;
                         existing.LastShownUnix = now;
+                        if (contextMs > 0) existing.ContextMs = contextMs;
+                        if (visualMs > 0) existing.VisualMs = visualMs;
+                        if (llmMs > 0) existing.LlmMs = llmMs;
+                        if (reactionMs > 0) existing.ReactionMs = reactionMs;
                         if (existing.ChosenIndex < 0 && string.IsNullOrEmpty(existing.ChosenReactionEmoji) && string.IsNullOrEmpty(existing.ActualSentText))
                         {
                             existing.Outcome = "pending";
@@ -1317,6 +1474,10 @@ namespace LarkPredictWin
                     ShownSuggestions = suggestions != null ? suggestions.Select(s => s.Text).ToList() : new List<string>(),
                     ShownReactions = shownReactions != null ? new List<string>(shownReactions) : new List<string>(),
                     LatencyMs = latencyMs,
+                    ContextMs = Math.Max(0, contextMs),
+                    VisualMs = Math.Max(0, visualMs),
+                    LlmMs = Math.Max(0, llmMs),
+                    ReactionMs = Math.Max(0, reactionMs),
                     UsedVisual = usedVisual,
                     ModelName = modelName ?? "",
                     CreatedAtUnix = now,
@@ -1328,7 +1489,7 @@ namespace LarkPredictWin
             }
         }
 
-        public void UpdateShownReactions(string eventId, List<string> shownReactions)
+        public void UpdateShownReactions(string eventId, List<string> shownReactions, long reactionMs = 0)
         {
             if (string.IsNullOrEmpty(eventId) || shownReactions == null) return;
             lock (_lock)
@@ -1336,11 +1497,12 @@ namespace LarkPredictWin
                 var ev = _events.LastOrDefault(x => x.EventId == eventId);
                 if (ev == null || !string.IsNullOrEmpty(ev.ChosenReactionEmoji)) return;
                 ev.ShownReactions = new List<string>(shownReactions);
+                if (reactionMs > 0) ev.ReactionMs = reactionMs;
                 SaveLocked();
             }
         }
 
-        public void UpdateShownSuggestions(string eventId, List<ReplySuggestion> suggestions, long latencyMs, bool usedVisual)
+        public void UpdateShownSuggestions(string eventId, List<ReplySuggestion> suggestions, long latencyMs, bool usedVisual, long contextMs = 0, long visualMs = 0, long llmMs = 0)
         {
             if (string.IsNullOrEmpty(eventId) || suggestions == null || suggestions.Count == 0) return;
             lock (_lock)
@@ -1349,8 +1511,27 @@ namespace LarkPredictWin
                 if (ev == null || ev.ChosenIndex >= 0) return;
                 ev.ShownSuggestions = suggestions.Select(s => s.Text).ToList();
                 if (latencyMs > 0) ev.LatencyMs = latencyMs;
+                if (contextMs > 0) ev.ContextMs = contextMs;
+                if (visualMs > 0) ev.VisualMs = visualMs;
+                if (llmMs > 0) ev.LlmMs = llmMs;
                 ev.UsedVisual = usedVisual;
                 SaveLocked();
+            }
+        }
+
+        public bool RecordDraftAbandoned(string eventId)
+        {
+            if (string.IsNullOrEmpty(eventId)) return false;
+            lock (_lock)
+            {
+                var ev = _events.LastOrDefault(x => x.EventId == eventId);
+                if (ev == null || ev.Reconciled || ev.ChosenIndex < 0 || !string.IsNullOrEmpty(ev.ActualSentText))
+                    return false;
+                ev.Outcome = "selected_then_abandoned";
+                ev.Reconciled = true;
+                SaveLocked();
+                AppLog.Info("Telemetry draft abandoned without send event=" + ev.EventId);
+                return true;
             }
         }
 
@@ -1524,8 +1705,20 @@ namespace LarkPredictWin
                 sum.ReactionShownCount = recent.Count(e => e.ShownReactions != null && e.ShownReactions.Count > 0);
                 sum.ShortMissCount = reconciled.Count(e => e.Outcome == "short_miss");
                 sum.LongFormIsolatedCount = reconciled.Count(e => e.Outcome == "long_form_isolated");
+                sum.SelectedAbandonedCount = reconciled.Count(e => e.Outcome == "selected_then_abandoned");
                 sum.SelectedUnverifiedCount = reconciled.Count(e => e.Outcome == "selected_unverified");
                 sum.NoiseCount = reconciled.Count(e => e.Outcome == "dismissed_noise" || e.Outcome == "silent_ignore");
+
+                var latRows = recent.Where(e => e.LatencyMs > 0).ToList();
+                sum.AvgLatencyMs = latRows.Count > 0 ? (long)latRows.Average(e => e.LatencyMs) : 0;
+                var ctxRows = recent.Where(e => e.ContextMs > 0).ToList();
+                sum.AvgContextMs = ctxRows.Count > 0 ? (long)ctxRows.Average(e => e.ContextMs) : 0;
+                var visRows = recent.Where(e => e.VisualMs > 0).ToList();
+                sum.AvgVisualMs = visRows.Count > 0 ? (long)visRows.Average(e => e.VisualMs) : 0;
+                var llmRows = recent.Where(e => e.LlmMs > 0).ToList();
+                sum.AvgLlmMs = llmRows.Count > 0 ? (long)llmRows.Average(e => e.LlmMs) : 0;
+                var rxRows = recent.Where(e => e.ReactionMs > 0).ToList();
+                sum.AvgReactionMs = rxRows.Count > 0 ? (long)rxRows.Average(e => e.ReactionMs) : 0;
 
                 int verifiedHits = sum.ExactHitCount + sum.EditedHitCount;
                 int inScope = verifiedHits + sum.ShortMissCount;

@@ -433,6 +433,7 @@ private struct OverlayBarView: View {
                 SuggestionGlassItem(
                     index: index + 1,
                     suggestion: item,
+                    sendsOnClick: viewModel.sendsOnClick,
                     isHovered: isHovered,
                     hoverNS: hoverNS
                 ) {
@@ -549,6 +550,7 @@ private struct SuggestionGlassItem: View {
 
     let index: Int
     let suggestion: ReplySuggestion
+    let sendsOnClick: Bool
     let isHovered: Bool
     let hoverNS: Namespace.ID
     let action: () -> Void
@@ -608,6 +610,11 @@ private struct SuggestionGlassItem: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .help(
+            sendsOnClick
+                ? "\(suggestion.text)\n⌘\(index) 直接发送 · ⇧⌘\(index) 只填入"
+                : "\(suggestion.text)\n⌘\(index) 填入输入框 · ⇧⌘\(index) 切换发送"
+        )
     }
 }
 

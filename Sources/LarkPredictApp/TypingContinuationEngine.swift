@@ -20,8 +20,10 @@ final class TypingContinuationEngine {
         config: LarkPredictConfig,
         owner: OwnerProfile,
         recentMessages: [ChatMessage],
+        chatToneNote: String? = nil,
         keychain: KeychainClient,
         gemini: GeminiClient,
+        openRouter: OpenRouterClient,
         onContinuationReady: @escaping @MainActor (String, String) -> Void
     ) {
         let cleaned = AXTextCleaner.stripInvisible(draftText)
@@ -69,29 +71,58 @@ final class TypingContinuationEngine {
                 return
             }
 
-            guard let apiKey = try? keychain.loadSecret(
-                service: config.keychainService,
-                account: config.keychainAccount
-            ) else {
-                return
-            }
-
-            let sys = PromptBuilder.buildContinuationSystemInstruction(owner: owner)
+            let sys = PromptBuilder.buildContinuationSystemInstruction(
+                owner: owner,
+                styleSamples: config.styleSamples,
+                chatToneNote: chatToneNote
+            )
             let prompt = PromptBuilder.buildContinuationUserPrompt(
                 chatName: chatName,
                 messages: recentMessages,
                 draftText: expectedDraft
             )
 
+            let geminiKey = try? keychain.loadSecret(
+                service: config.keychainService,
+                account: config.keychainAccount
+            )
+            let openRouterKey = try? keychain.loadSecret(
+                service: config.openRouterKeychainService,
+                account: config.openRouterKeychainAccount
+            )
+
+            let useOpenRouter: Bool
+            switch config.mainModelProvider {
+            case .openRouter:
+                useOpenRouter = (openRouterKey != nil)
+            case .gemini:
+                useOpenRouter = (geminiKey == nil && openRouterKey != nil)
+            }
+
             do {
-                let result = try await gemini.predictContinuation(
-                    apiKey: apiKey,
-                    model: config.continuationModel,
-                    systemInstruction: sys,
-                    userPrompt: prompt
-                )
+                let rawContinuation: String
+                if useOpenRouter, let orKey = openRouterKey {
+                    let result = try await openRouter.predictContinuation(
+                        apiKey: orKey,
+                        baseURL: config.openRouterBaseURL,
+                        model: config.normalizedOpenRouterModelId,
+                        systemInstruction: sys,
+                        userPrompt: prompt
+                    )
+                    rawContinuation = result.continuation
+                } else if let gKey = geminiKey {
+                    let result = try await gemini.predictContinuation(
+                        apiKey: gKey,
+                        model: config.continuationModel,
+                        systemInstruction: sys,
+                        userPrompt: prompt
+                    )
+                    rawContinuation = result.continuation
+                } else {
+                    return
+                }
                 try Task.checkCancellation()
-                let suffix = AXTextCleaner.stripDraftOverlap(draft: expectedDraft, continuation: result.continuation)
+                let suffix = AXTextCleaner.stripDraftOverlap(draft: expectedDraft, continuation: rawContinuation)
                 guard !suffix.isEmpty, suffix.count <= 28 else { return }
                 await MainActor.run {
                     guard self.lastObservedDraft == expectedDraft else { return }

@@ -43,12 +43,14 @@ final class ClipboardPaster {
 
     /// Pastes `text` into Lark's message input box without losing Lark focus and restores the previous pasteboard after ~140ms.
     /// `sendEnterAfterPaste` is only enabled by explicit user configuration; Enter is posted solely after the post-paste draft guard matches.
+    /// When `preserveCaret` is `true` (used for Tab typing continuation), NEVER clicks inside the input box so the caret stays at the draft tail.
     func paste(
         text: String,
         intoLarkPid pid: pid_t?,
         inputElement: AXUIElement?,
         inputBoxFrameCG: CGRect?,
         sendEnterAfterPaste: Bool = false,
+        preserveCaret: Bool = false,
         chatName: String = "",
         onSendResult: ((Bool) -> Void)? = nil
     ) {
@@ -63,8 +65,13 @@ final class ClipboardPaster {
         pb.setString(text, forType: .string)
         let writtenChangeCount = pb.changeCount
 
-        let didFocus = ensureInputFocused(larkPid: pid, inputElement: inputElement, inputBoxFrameCG: inputBoxFrameCG)
-        let pasteDelay: TimeInterval = didFocus ? 0.01 : 0.035
+        let didFocus = ensureInputFocused(
+            larkPid: pid,
+            inputElement: inputElement,
+            inputBoxFrameCG: inputBoxFrameCG,
+            preserveCaret: preserveCaret
+        )
+        let pasteDelay: TimeInterval = didFocus ? 0.01 : (preserveCaret ? 0.015 : 0.035)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + pasteDelay) { [weak self] in
             self?.postCommandV()
@@ -149,7 +156,12 @@ final class ClipboardPaster {
         guardedSendGeneration &+= 1
     }
 
-    private func ensureInputFocused(larkPid: pid_t?, inputElement: AXUIElement?, inputBoxFrameCG: CGRect?) -> Bool {
+    private func ensureInputFocused(
+        larkPid: pid_t?,
+        inputElement: AXUIElement?,
+        inputBoxFrameCG: CGRect?,
+        preserveCaret: Bool = false
+    ) -> Bool {
         if let el = inputElement {
             var focusedRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(el, kAXFocusedAttribute as CFString, &focusedRef) == .success,
@@ -165,6 +177,11 @@ final class ClipboardPaster {
            let app = NSRunningApplication(processIdentifier: pid),
            !app.isActive {
             app.activate(options: [])
+        }
+
+        // Preserve existing caret position during Tab inline continuation; never click mid-box.
+        if preserveCaret {
+            return true
         }
 
         if let frame = inputBoxFrameCG, frame.width > 20, frame.height > 10 {

@@ -152,7 +152,12 @@ namespace LarkPredictWin
             }
 
             sw.Stop();
-            var list = ParseSuggestionsJson(raw, policy != null ? policy.MaxReplyChars : 25);
+            string latestIncoming = "";
+            if (larkCtx != null && larkCtx.Messages != null && larkCtx.Messages.Count > 0)
+                latestIncoming = larkCtx.Messages[larkCtx.Messages.Count - 1].Text ?? "";
+            else if (snap != null && snap.Messages != null && snap.Messages.Count > 0)
+                latestIncoming = snap.Messages[snap.Messages.Count - 1].Text ?? "";
+            var list = ParseSuggestionsJson(raw, policy != null ? policy.MaxReplyChars : 25, latestIncoming);
             return new PredictionResult
             {
                 Suggestions = list,
@@ -348,13 +353,13 @@ namespace LarkPredictWin
             var genConfig = new Dictionary<string, object> { { "temperature", temp } };
             if (fastShortJson)
             {
-                genConfig["maxOutputTokens"] = 320;
+                genConfig["maxOutputTokens"] = 1024;
             }
             string lower = model.ToLowerInvariant();
             if (highThinking && (lower.Contains("neon") || lower.Contains("hydrogen") || lower.Contains("pro")))
             {
                 genConfig["thinkingConfig"] = new Dictionary<string, object> { { "thinkingLevel", "HIGH" } };
-                genConfig["maxOutputTokens"] = 8192;
+                genConfig["maxOutputTokens"] = 65536;
             }
             else if (lower.Contains("hydrogen"))
             {
@@ -388,9 +393,15 @@ namespace LarkPredictWin
                     var cands = root != null && root.ContainsKey("candidates") ? root["candidates"] as object[] : null;
                     if (cands == null || cands.Length == 0) throw new InvalidOperationException("模型返回空候选");
                     var first = cands[0] as Dictionary<string, object>;
+                    string finishReason = (first != null && first.ContainsKey("finishReason") ? first["finishReason"] as string : "") ?? "";
                     var content = first != null && first.ContainsKey("content") ? first["content"] as Dictionary<string, object> : null;
                     var parts = content != null && content.ContainsKey("parts") ? content["parts"] as object[] : null;
-                    if (parts == null) throw new InvalidOperationException("模型响应缺少 parts");
+                    if (parts == null)
+                    {
+                        if (string.Equals(finishReason, "MAX_TOKENS", StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidOperationException("模型思考触发 MAX_TOKENS 截断，未能输出完整 JSON");
+                        throw new InvalidOperationException("模型响应缺少 parts");
+                    }
 
                     var sb = new StringBuilder();
                     foreach (var pObj in parts)
@@ -399,6 +410,12 @@ namespace LarkPredictWin
                         if (p == null) continue;
                         if (p.ContainsKey("thought") && p["thought"] is bool && (bool)p["thought"]) continue;
                         if (p.ContainsKey("text") && p["text"] is string) sb.Append((string)p["text"]);
+                    }
+                    if (string.Equals(finishReason, "MAX_TOKENS", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AppLog.Error("Gemini response hit finishReason=MAX_TOKENS model=" + model + " outLen=" + sb.Length);
+                        if (sb.Length == 0)
+                            throw new InvalidOperationException("模型思考触发 MAX_TOKENS 截断，未能输出完整 JSON");
                     }
                     return sb.ToString();
                 }
@@ -488,7 +505,7 @@ namespace LarkPredictWin
             };
             if (fastShortJson)
             {
-                body["max_tokens"] = 320;
+                body["max_tokens"] = 1024;
             }
 
             using (var req = new HttpRequestMessage(HttpMethod.Post, url))
@@ -824,8 +841,18 @@ namespace LarkPredictWin
             sb.AppendLine("=== 近 14 天总体指标（长文小作文与重复曝光已自动隔离） ===");
             sb.AppendLine(string.Format("总曝光={0} | 已核对={1} | 核实命中率={2:P1} | 零改直发率={3:P1} | 总采纳率={4:P1} | 不回/打扰率={5:P1} | 小作文隔离占比={6:P1}",
                 sum.TotalShown, sum.ReconciledTotal, sum.ShortReplyHitRate, sum.ZeroEditHitRate, sum.AdoptionRate, sum.NoReplyRate, sum.LongFormRatio));
-            sb.AppendLine(string.Format("明细: exactHit={0}, editedHit={1}, assistedSeed={2}, reactionHit={3}/{4}曝光, shortMiss={5}, selectedUnverified={6}, longFormIsolated={7}, noise={8}",
-                sum.ExactHitCount, sum.EditedHitCount, sum.AssistedSeedCount, sum.ReactionHitCount, sum.ReactionShownCount, sum.ShortMissCount, sum.SelectedUnverifiedCount, sum.LongFormIsolatedCount, sum.NoiseCount));
+            sb.AppendLine(string.Format("明细: exactHit={0}, editedHit={1}, assistedSeed={2}, reactionHit={3}/{4}曝光, shortMiss={5}, selectedAbandoned={6}, selectedUnverified={7}, longFormIsolated={8}, noise={9}",
+                sum.ExactHitCount, sum.EditedHitCount, sum.AssistedSeedCount, sum.ReactionHitCount, sum.ReactionShownCount, sum.ShortMissCount, sum.SelectedAbandonedCount, sum.SelectedUnverifiedCount, sum.LongFormIsolatedCount, sum.NoiseCount));
+            if (sum.AvgLatencyMs > 0)
+            {
+                var stageParts = new List<string>();
+                if (sum.AvgContextMs > 0) stageParts.Add("上下文 " + sum.AvgContextMs + "ms");
+                if (sum.AvgVisualMs > 0) stageParts.Add("截图 " + sum.AvgVisualMs + "ms");
+                if (sum.AvgLlmMs > 0) stageParts.Add("文本模型 " + sum.AvgLlmMs + "ms");
+                if (sum.AvgReactionMs > 0) stageParts.Add("表情轨 " + sum.AvgReactionMs + "ms");
+                string stageText = stageParts.Count > 0 ? ("｜分段：" + string.Join(" / ", stageParts)) : "";
+                sb.AppendLine("均值延迟: " + sum.AvgLatencyMs + "ms" + stageText);
+            }
 
             if (sum.GateSuppressedTotals != null && sum.GateSuppressedTotals.Count > 0)
             {
@@ -890,10 +917,10 @@ namespace LarkPredictWin
             return sb.ToString();
         }
 
-        public static List<ReplySuggestion> ParseSuggestionsJson(string raw, int maxChars = 35)
+        public static List<ReplySuggestion> ParseSuggestionsJson(string raw, int maxChars = 35, string incomingText = "")
         {
-            var list = new List<ReplySuggestion>();
-            if (string.IsNullOrWhiteSpace(raw)) return list;
+            var rawList = new List<ReplySuggestion>();
+            if (string.IsNullOrWhiteSpace(raw)) return rawList;
 
             string s = ExtractJsonObject(raw);
             try
@@ -905,18 +932,9 @@ namespace LarkPredictWin
                     {
                         var item = itemObj as Dictionary<string, object>;
                         if (item == null) continue;
-                        string label = (item.ContainsKey("label") ? item["label"] as string : "") ?? "建议";
+                        string label = (item.ContainsKey("label") ? item["label"] as string : "") ?? "";
                         string text = (item.ContainsKey("text") ? item["text"] as string : "") ?? "";
-                        text = text.Trim().Trim('"', '“', '”');
-                        if (maxChars > 0 && text.Length > Math.Max(35, maxChars + 8))
-                            text = text.Substring(0, Math.Max(35, maxChars + 8));
-                        label = label.Trim();
-                        if (label.Length > 6) label = label.Substring(0, 6);
-                        if (text.Length > 0)
-                        {
-                            list.Add(new ReplySuggestion { Label = label.Length > 0 ? label : "回复", Text = text });
-                        }
-                        if (list.Count >= 3) break;
+                        rawList.Add(new ReplySuggestion { Label = label, Text = text });
                     }
                 }
             }
@@ -924,7 +942,133 @@ namespace LarkPredictWin
             {
                 AppLog.Error("ParseSuggestionsJson failed: " + ex.Message);
             }
-            return list;
+            return SanitizeSuggestions(rawList, maxChars, incomingText, 3);
+        }
+
+        public static List<ReplySuggestion> SanitizeSuggestions(List<ReplySuggestion> items, int maxReplyChars = 35, string incomingText = "", int limit = 3)
+        {
+            var deduped = new List<ReplySuggestion>();
+            if (items == null || items.Count == 0 || limit <= 0) return deduped;
+
+            int hardCap = Math.Max(35, Math.Min(50, (maxReplyChars > 0 ? maxReplyChars : 25) + 10));
+            foreach (var item in items)
+            {
+                if (item == null) continue;
+                string cleanedText = CleanSuggestionText(item.Text, hardCap);
+                if (cleanedText.Length == 0) continue;
+
+                bool isDup = false;
+                for (int i = 0; i < deduped.Count; i++)
+                {
+                    if (ReplyScopeClassifier.ComputeSimilarity(deduped[i].Text, cleanedText) >= 0.90)
+                    {
+                        isDup = true;
+                        break;
+                    }
+                }
+                if (isDup) continue;
+
+                string cleanedLabel = CleanSuggestionLabel(item.Label);
+                deduped.Add(new ReplySuggestion { Label = cleanedLabel, Text = cleanedText });
+            }
+
+            string cleanIncoming = (incomingText ?? "").Trim();
+            if (cleanIncoming.Length >= 6 && deduped.Count > 1)
+            {
+                var withoutEcho = deduped.Where(x => ReplyScopeClassifier.ComputeSimilarity(x.Text, cleanIncoming) < 0.98).ToList();
+                if (withoutEcho.Count > 0) return withoutEcho.Take(limit).ToList();
+            }
+            return deduped.Take(limit).ToList();
+        }
+
+        private static string CleanSuggestionLabel(string raw)
+        {
+            string s = (raw ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+            bool stripped = true;
+            while (stripped && s.Length >= 2)
+            {
+                stripped = false;
+                char first = s[0];
+                char last = s[s.Length - 1];
+                if ((first == '[' && last == ']') || (first == '【' && last == '】') ||
+                    (first == '(' && last == ')') || (first == '（' && last == '）') ||
+                    (first == '"' && last == '"') || (first == '“' && last == '”'))
+                {
+                    s = s.Substring(1, s.Length - 2).Trim();
+                    stripped = true;
+                }
+            }
+            if (s.Length == 0) return "回复";
+            return s.Length > 6 ? s.Substring(0, 6) : s;
+        }
+
+        private static string CleanSuggestionText(string raw, int maxChars)
+        {
+            string s = (raw ?? "").Replace("\r\n", " ").Replace("\r", " ").Replace("\n", " ").Trim();
+            if (s.Length == 0) return "";
+
+            // Strip leading single-digit list numbering/bullet prefixes (e.g. "1. ", "2、", "- ", "• ").
+            // Require whitespace after '.'/':'/'：' so times/decimals/dates like "3:30 见" or "2.5 小时" are never mangled.
+            for (int pass = 0; pass < 2; pass++)
+            {
+                if (s.Length >= 2 && (s[0] == '-' || s[0] == '•' || s[0] == '·' || s[0] == '*') && char.IsWhiteSpace(s[1]))
+                {
+                    s = s.Substring(2).Trim();
+                    continue;
+                }
+                if (s.Length >= 2 && s[0] >= '1' && s[0] <= '9')
+                {
+                    char sep = s[1];
+                    if (sep == '、' || sep == ')' || sep == '）')
+                    {
+                        s = s.Substring(2).Trim();
+                        continue;
+                    }
+                    if ((sep == '.' || sep == ':' || sep == '：') && s.Length >= 3 && char.IsWhiteSpace(s[2]))
+                    {
+                        s = s.Substring(2).Trim();
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            // Strip matching outer quotes
+            bool unwrapped = true;
+            while (unwrapped && s.Length >= 2)
+            {
+                unwrapped = false;
+                char first = s[0];
+                char last = s[s.Length - 1];
+                if ((first == '"' && last == '"') || (first == '“' && last == '”') ||
+                    (first == '「' && last == '」') || (first == '『' && last == '』') ||
+                    (first == '\'' && last == '\'') || (first == '‘' && last == '’'))
+                {
+                    s = s.Substring(1, s.Length - 2).Trim();
+                    unwrapped = true;
+                }
+            }
+
+            while (s.IndexOf("  ", StringComparison.Ordinal) >= 0)
+                s = s.Replace("  ", " ");
+            s = s.Trim();
+            if (s.Length == 0) return "";
+
+            int cap = Math.Max(20, maxChars);
+            if (s.Length <= cap) return s;
+
+            int minBreak = Math.Max(12, (cap * 65) / 100);
+            for (int idx = cap - 1; idx >= minBreak; idx--)
+            {
+                char c = s[idx];
+                if (c == '。' || c == '！' || c == '？' || c == '!' || c == '?' || c == '；' || c == ';' || c == '，' || c == ',' || c == ' ')
+                {
+                    int end = (c == ' ' || c == '，' || c == ',' || c == '；' || c == ';') ? idx : (idx + 1);
+                    string cand = s.Substring(0, end).Trim();
+                    if (cand.Length > 0) return cand;
+                }
+            }
+            return s.Substring(0, cap).Trim();
         }
 
         public static List<ReactionSuggestion> ParseReactionsJson(string raw)

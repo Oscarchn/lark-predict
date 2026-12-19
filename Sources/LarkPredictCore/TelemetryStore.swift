@@ -462,6 +462,10 @@ public struct TelemetrySummary: Codable, Equatable, Sendable {
     public let userEmojiHistogram: [String: Int]
     public let topReactionMisses: [ReactionMissDiagnosticSample]
     public let avgLatencyMs: Int
+    public let avgContextMs: Int
+    public let avgVisualMs: Int
+    public let avgLlmMs: Int
+    public let avgReactionMs: Int
     public let newReconciledSinceLastEvolution: Int
     public let perChatStats: [ChatTelemetryStat]
     public let topShortMisses: [MissDiagnosticSample]
@@ -497,6 +501,10 @@ public struct TelemetrySummary: Codable, Equatable, Sendable {
         userEmojiHistogram: [String: Int],
         topReactionMisses: [ReactionMissDiagnosticSample],
         avgLatencyMs: Int,
+        avgContextMs: Int = 0,
+        avgVisualMs: Int = 0,
+        avgLlmMs: Int = 0,
+        avgReactionMs: Int = 0,
         newReconciledSinceLastEvolution: Int,
         perChatStats: [ChatTelemetryStat],
         topShortMisses: [MissDiagnosticSample],
@@ -532,6 +540,10 @@ public struct TelemetrySummary: Codable, Equatable, Sendable {
         self.userEmojiHistogram = userEmojiHistogram
         self.topReactionMisses = topReactionMisses
         self.avgLatencyMs = avgLatencyMs
+        self.avgContextMs = avgContextMs
+        self.avgVisualMs = avgVisualMs
+        self.avgLlmMs = avgLlmMs
+        self.avgReactionMs = avgReactionMs
         self.newReconciledSinceLastEvolution = newReconciledSinceLastEvolution
         self.perChatStats = perChatStats
         self.topShortMisses = topShortMisses
@@ -654,7 +666,11 @@ public final class TelemetryStore: @unchecked Sendable {
             semantic_score REAL,
             semantic_category TEXT,
             semantic_noise_prob REAL,
-            thread_id TEXT
+            thread_id TEXT,
+            context_ms INTEGER,
+            visual_ms INTEGER,
+            llm_ms INTEGER,
+            reaction_ms INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_prediction_events_shown_at ON prediction_events(shown_at DESC);
         CREATE INDEX IF NOT EXISTS idx_prediction_events_outcome ON prediction_events(outcome, shown_at);
@@ -750,6 +766,10 @@ public final class TelemetryStore: @unchecked Sendable {
             "ALTER TABLE prediction_events ADD COLUMN last_shown_at REAL;",
             "ALTER TABLE prediction_events ADD COLUMN chosen_at REAL;",
             "ALTER TABLE prediction_events ADD COLUMN matched_sent_msg_id TEXT;",
+            "ALTER TABLE prediction_events ADD COLUMN context_ms INTEGER;",
+            "ALTER TABLE prediction_events ADD COLUMN visual_ms INTEGER;",
+            "ALTER TABLE prediction_events ADD COLUMN llm_ms INTEGER;",
+            "ALTER TABLE prediction_events ADD COLUMN reaction_ms INTEGER;",
         ]
         for sql in migrations {
             let column = sql.split(separator: " ")[5]
@@ -805,7 +825,8 @@ public final class TelemetryStore: @unchecked Sendable {
         shownReactions: [String] = [],
         latencyMs: Int,
         modelName: String,
-        threadId: String? = nil
+        threadId: String? = nil,
+        stageTimings: PredictionStageTimings? = nil
     ) -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -815,12 +836,17 @@ public final class TelemetryStore: @unchecked Sendable {
         let reactionsJSON = (try? String(data: JSONEncoder().encode(shownReactions), encoding: .utf8)) ?? "[]"
         if !lastIncomingMsgId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let reuse = """
-            UPDATE prediction_events SET reshow_count = reshow_count + 1, last_shown_at = ?,
+            UPDATE prediction_events SET reshow_count = reshow_count + 1, last_shown_at = ?1,
                 outcome = CASE WHEN chosen_index IS NULL AND chosen_reaction_emoji IS NULL AND actual_sent_text IS NULL THEN 'pending' ELSE outcome END,
-                pills_json = CASE WHEN chosen_index IS NULL AND chosen_reaction_emoji IS NULL AND actual_sent_text IS NULL THEN ? ELSE pills_json END,
-                shown_reactions_json = CASE WHEN chosen_index IS NULL AND chosen_reaction_emoji IS NULL AND actual_sent_text IS NULL THEN ? ELSE shown_reactions_json END
+                pills_json = CASE WHEN chosen_index IS NULL AND chosen_reaction_emoji IS NULL AND actual_sent_text IS NULL THEN ?2 ELSE pills_json END,
+                shown_reactions_json = CASE WHEN chosen_index IS NULL AND chosen_reaction_emoji IS NULL AND actual_sent_text IS NULL THEN ?3 ELSE shown_reactions_json END,
+                latency_ms = CASE WHEN ?12 > 0 AND chosen_index IS NULL AND chosen_reaction_emoji IS NULL AND actual_sent_text IS NULL THEN ?12 ELSE latency_ms END,
+                context_ms = CASE WHEN ?8 IS NOT NULL THEN ?8 ELSE context_ms END,
+                visual_ms = CASE WHEN ?9 IS NOT NULL THEN ?9 ELSE visual_ms END,
+                llm_ms = CASE WHEN ?10 IS NOT NULL THEN ?10 ELSE llm_ms END,
+                reaction_ms = CASE WHEN ?11 IS NOT NULL THEN ?11 ELSE reaction_ms END
             WHERE event_id = (SELECT event_id FROM prediction_events
-                WHERE chat_id = ? AND thread_id IS nullif(?, '') AND last_incoming_msg_id = ? AND policy_version = ?
+                WHERE chat_id = ?4 AND thread_id IS nullif(?5, '') AND last_incoming_msg_id = ?6 AND policy_version = ?7
                 ORDER BY shown_at DESC LIMIT 1)
             RETURNING event_id;
             """
@@ -834,6 +860,11 @@ public final class TelemetryStore: @unchecked Sendable {
             sqlite3_bind_text(stmt, 5, threadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", -1, sqliteTransient)
             sqlite3_bind_text(stmt, 6, lastIncomingMsgId, -1, sqliteTransient)
             sqlite3_bind_int(stmt, 7, Int32(policyVersion))
+            bindOptionalInt(stmt, 8, stageTimings?.contextMs)
+            bindOptionalInt(stmt, 9, stageTimings?.visualMs)
+            bindOptionalInt(stmt, 10, stageTimings?.llmMs)
+            bindOptionalInt(stmt, 11, stageTimings?.reactionMs)
+            sqlite3_bind_int(stmt, 12, Int32(max(0, latencyMs)))
             let result = sqlite3_step(stmt)
             if result == SQLITE_ROW { return columnString(stmt, 0) }
             guard result == SQLITE_DONE else { return nil }
@@ -843,8 +874,9 @@ public final class TelemetryStore: @unchecked Sendable {
         INSERT INTO prediction_events (
             event_id, shown_at, policy_version, chat_id, chat_name, chat_type,
             trigger_source, last_incoming_msg_id, incoming_snippet, pills_json,
-            shown_reactions_json, latency_ms, model_name, thread_id, outcome, last_shown_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?2);
+            shown_reactions_json, latency_ms, model_name, thread_id, outcome, last_shown_at,
+            context_ms, visual_ms, llm_ms, reaction_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'pending', ?2, ?15, ?16, ?17, ?18);
         """
 
         var stmt: OpaquePointer?
@@ -871,6 +903,10 @@ public final class TelemetryStore: @unchecked Sendable {
         } else {
             sqlite3_bind_null(stmt, 14)
         }
+        bindOptionalInt(stmt, 15, stageTimings?.contextMs)
+        bindOptionalInt(stmt, 16, stageTimings?.visualMs)
+        bindOptionalInt(stmt, 17, stageTimings?.llmMs)
+        bindOptionalInt(stmt, 18, stageTimings?.reactionMs)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else { return nil }
         pruneLocked(db: db)
@@ -925,15 +961,38 @@ public final class TelemetryStore: @unchecked Sendable {
         sqlite3_step(stmt)
     }
 
-    public func updateShownReactions(eventId: String, shownReactions: [String]) {
+    /// Marks a fill-mode pill click whose pasted draft was explicitly cleared without pressing Enter (`ER-2026-03`).
+    @discardableResult
+    public func recordDraftAbandoned(eventId: String, abandonedAt: Date = Date()) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db = try? ensureOpenLocked() else { return false }
+
+        let sql = """
+        UPDATE prediction_events
+        SET outcome = 'selectedThenAbandoned', similarity = 0.0, reconciled_at = ?
+        WHERE event_id = ? AND outcome = 'pending' AND chosen_index IS NOT NULL AND shift_used = 0 AND actual_sent_text IS NULL;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_double(stmt, 1, abandonedAt.timeIntervalSince1970)
+        sqlite3_bind_text(stmt, 2, eventId, -1, sqliteTransient)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+        return sqlite3_changes(db) > 0
+    }
+
+    public func updateShownReactions(eventId: String, shownReactions: [String], reactionMs: Int? = nil) {
         lock.lock()
         defer { lock.unlock() }
         guard let db = try? ensureOpenLocked() else { return }
 
         let sql = """
         UPDATE prediction_events
-        SET shown_reactions_json = ?
-        WHERE event_id = ? AND chosen_reaction_emoji IS NULL;
+        SET shown_reactions_json = ?1,
+            reaction_ms = CASE WHEN ?3 IS NOT NULL THEN ?3 ELSE reaction_ms END
+        WHERE event_id = ?2 AND chosen_reaction_emoji IS NULL;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
@@ -942,6 +1001,7 @@ public final class TelemetryStore: @unchecked Sendable {
         let encoded = (try? String(data: JSONEncoder().encode(shownReactions), encoding: .utf8)) ?? "[]"
         sqlite3_bind_text(stmt, 1, encoded, -1, sqliteTransient)
         sqlite3_bind_text(stmt, 2, eventId, -1, sqliteTransient)
+        bindOptionalInt(stmt, 3, reactionMs)
         sqlite3_step(stmt)
     }
 
@@ -1205,7 +1265,8 @@ public final class TelemetryStore: @unchecked Sendable {
                incoming_snippet, pills_json, latency_ms, chosen_text, actual_sent_text,
                similarity, outcome, reconciled_at,
                shown_reactions_json, chosen_reaction_emoji, actual_user_reactions_json,
-               semantic_score, semantic_category, model_name
+               semantic_score, semantic_category, model_name,
+               context_ms, visual_ms, llm_ms, reaction_ms
         FROM prediction_events
         WHERE shown_at >= ?
         ORDER BY (policy_version = ?) DESC, shown_at DESC;
@@ -1236,6 +1297,14 @@ public final class TelemetryStore: @unchecked Sendable {
         var reactionMissedOpportunities = 0
         var reactionWrongEmojis = 0
         var latencySum = 0
+        var contextMsSum = 0
+        var contextMsCount = 0
+        var visualMsSum = 0
+        var visualMsCount = 0
+        var llmMsSum = 0
+        var llmMsCount = 0
+        var reactionMsSum = 0
+        var reactionMsCount = 0
         var newReconciled = 0
 
         struct ChatAcc {
@@ -1313,6 +1382,22 @@ public final class TelemetryStore: @unchecked Sendable {
             }
 
             latencySum += max(0, latencyMs)
+            if let ctxMs = columnOptionalInt(stmt, 20), ctxMs >= 0 {
+                contextMsSum += ctxMs
+                contextMsCount += 1
+            }
+            if let visMs = columnOptionalInt(stmt, 21), visMs >= 0 {
+                visualMsSum += visMs
+                visualMsCount += 1
+            }
+            if let llmMs = columnOptionalInt(stmt, 22), llmMs >= 0 {
+                llmMsSum += llmMs
+                llmMsCount += 1
+            }
+            if let rxMs = columnOptionalInt(stmt, 23), rxMs >= 0 {
+                reactionMsSum += rxMs
+                reactionMsCount += 1
+            }
             let chatKey = chatId.isEmpty ? chatName : chatId
             var acc = chatMap[chatKey] ?? ChatAcc(chatId: chatId, chatName: chatName, chatType: chatType)
             acc.totalShown += 1
@@ -1437,6 +1522,10 @@ public final class TelemetryStore: @unchecked Sendable {
         let longFormRatio = totalReplies > 0 ? Double(assistedSeeds + longFormOutOfScope) / Double(totalReplies) : 0
         let reactionAdoptionRate = reactionShownCount > 0 ? Double(reactionHits) / Double(reactionShownCount) : 0
         let avgLatency = totalShown > 0 ? latencySum / totalShown : 0
+        let avgContextMs = contextMsCount > 0 ? contextMsSum / contextMsCount : 0
+        let avgVisualMs = visualMsCount > 0 ? visualMsSum / visualMsCount : 0
+        let avgLlmMs = llmMsCount > 0 ? llmMsSum / llmMsCount : 0
+        let avgReactionMs = reactionMsCount > 0 ? reactionMsSum / reactionMsCount : 0
 
         let perChatStats = chatMap.values.map {
             ChatTelemetryStat(
@@ -1488,6 +1577,10 @@ public final class TelemetryStore: @unchecked Sendable {
             userEmojiHistogram: emojiHistogram,
             topReactionMisses: topReactionMisses,
             avgLatencyMs: avgLatency,
+            avgContextMs: avgContextMs,
+            avgVisualMs: avgVisualMs,
+            avgLlmMs: avgLlmMs,
+            avgReactionMs: avgReactionMs,
             newReconciledSinceLastEvolution: newReconciled,
             perChatStats: Array(perChatStats.prefix(12)),
             topShortMisses: topMisses,
@@ -1672,6 +1765,19 @@ public final class TelemetryStore: @unchecked Sendable {
         DELETE FROM gate_events WHERE ts < \(cutoff)
         OR rowid IN (SELECT rowid FROM gate_events ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET 2000);
         """, nil, nil, nil)
+    }
+
+    private func bindOptionalInt(_ stmt: OpaquePointer, _ index: Int32, _ value: Int?) {
+        if let value {
+            sqlite3_bind_int(stmt, index, Int32(max(0, value)))
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
+    private func columnOptionalInt(_ stmt: OpaquePointer, _ index: Int32) -> Int? {
+        guard sqlite3_column_type(stmt, index) != SQLITE_NULL else { return nil }
+        return Int(sqlite3_column_int(stmt, index))
     }
 
     private func columnString(_ stmt: OpaquePointer, _ index: Int32) -> String {

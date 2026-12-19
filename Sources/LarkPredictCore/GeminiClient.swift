@@ -1,10 +1,11 @@
 import Foundation
 
-public enum GeminiClientError: Error, LocalizedError {
+public enum GeminiClientError: Error, LocalizedError, Equatable {
     case invalidEndpoint
     case httpError(statusCode: Int, message: String)
     case emptyResponse
     case malformedJSON
+    case truncatedMaxTokens
 
     public var errorDescription: String? {
         switch self {
@@ -12,6 +13,7 @@ public enum GeminiClientError: Error, LocalizedError {
         case .httpError(let code, let msg): return "Gemini HTTP \(code): \(msg)"
         case .emptyResponse: return "Gemini returned no candidates"
         case .malformedJSON: return "Gemini structured JSON parsing failed"
+        case .truncatedMaxTokens: return "Gemini output hit MAX_TOKENS limit before completing JSON"
         }
     }
 }
@@ -159,7 +161,7 @@ public final class GeminiClient: @unchecked Sendable {
             ],
             "generationConfig": [
                 "temperature": 0.2,
-                "maxOutputTokens": 256,
+                "maxOutputTokens": 1024,
                 "thinkingConfig": [
                     "thinkingLevel": thinkingLevel(for: model),
                 ],
@@ -482,7 +484,7 @@ public final class GeminiClient: @unchecked Sendable {
             ],
             "generationConfig": [
                 "temperature": 0.2,
-                "maxOutputTokens": 16384,
+                "maxOutputTokens": 65536,
                 "responseMimeType": "application/json",
                 "responseSchema": responseSchema,
                 "thinkingConfig": [
@@ -521,10 +523,12 @@ public final class GeminiClient: @unchecked Sendable {
             systemInstruction: systemInstruction,
             userPrompt: userPrompt
         )
-        let (data, _) = try await post(url: url, apiKey: trimmedKey, bodyData: bodyData, useStrategySession: true)
+        let (data, statusCode) = try await post(url: url, apiKey: trimmedKey, bodyData: bodyData, useStrategySession: true)
         let latencyMs = Int(Date().timeIntervalSince(start) * 1000)
 
+        let finishReason = Self.extractFinishReason(from: data)
         let parsed = try Self.parseStrategyDiagnosisEnvelope(from: data)
+        AppLog.info("Gemini strategy diagnosis model=\(model) status=\(statusCode) finishReason=\(finishReason) elapsed=\(latencyMs)ms tokens(p=\(parsed.promptTokens),t=\(parsed.thoughtsTokens),c=\(parsed.candidateTokens))")
         return (parsed.report, parsed.rawJSON, latencyMs, parsed.promptTokens, parsed.thoughtsTokens, parsed.candidateTokens)
     }
 
@@ -1036,6 +1040,9 @@ public final class GeminiClient: @unchecked Sendable {
         let cleanedText = stripMarkdownCodeFences(text)
         guard let innerData = cleanedText.data(using: .utf8),
               let decoded = try? JSONDecoder().decode(RawReactionsOnlyJSON.self, from: innerData) else {
+            if extractFinishReason(from: data) == "MAX_TOKENS" {
+                throw GeminiClientError.truncatedMaxTokens
+            }
             throw GeminiClientError.malformedJSON
         }
 
@@ -1077,15 +1084,16 @@ public final class GeminiClient: @unchecked Sendable {
         let cleanedText = stripMarkdownCodeFences(text)
         guard let innerData = cleanedText.data(using: .utf8),
               let decoded = try? JSONDecoder().decode(RawSuggestionsJSON.self, from: innerData) else {
+            if extractFinishReason(from: data) == "MAX_TOKENS" {
+                throw GeminiClientError.truncatedMaxTokens
+            }
             throw GeminiClientError.malformedJSON
         }
 
-        let cleaned: [ReplySuggestion] = decoded.suggestions.prefix(3).enumerated().compactMap { idx, item in
-            let textClean = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !textClean.isEmpty else { return nil }
-            let labelClean = String(item.label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(6))
-            return ReplySuggestion(id: "sug-\(idx)-\(textClean.hashValue)", label: labelClean, text: textClean)
+        let rawSuggestions: [ReplySuggestion] = decoded.suggestions.enumerated().map { idx, item in
+            ReplySuggestion(id: "sug-\(idx)-\(item.text.hashValue)", label: item.label, text: item.text)
         }
+        let cleaned = SuggestionSanitizer.sanitize(rawSuggestions, maxReplyChars: 35, limit: 3)
         guard !cleaned.isEmpty else {
             throw GeminiClientError.emptyResponse
         }
@@ -1111,8 +1119,12 @@ public final class GeminiClient: @unchecked Sendable {
         candidateTokens: Int
     ) {
         let (text, promptTokens, thoughtsTokens, candidateTokens) = try extractFirstTextPart(from: data)
-        guard let innerData = text.data(using: .utf8),
+        let cleanedText = stripMarkdownCodeFences(text)
+        guard let innerData = cleanedText.data(using: .utf8),
               let decoded = try? JSONDecoder().decode(RawContinuationJSON.self, from: innerData) else {
+            if extractFinishReason(from: data) == "MAX_TOKENS" {
+                throw GeminiClientError.truncatedMaxTokens
+            }
             throw GeminiClientError.malformedJSON
         }
         return (decoded.continuation.trimmingCharacters(in: .newlines), promptTokens, thoughtsTokens, candidateTokens)
@@ -1125,17 +1137,21 @@ public final class GeminiClient: @unchecked Sendable {
         thoughtsTokens: Int,
         candidateTokens: Int
     ) {
+        let finishReason = extractFinishReason(from: data)
         let (rawText, promptTokens, thoughtsTokens, candidateTokens) = try extractFirstTextPart(from: data)
         let cleaned = stripMarkdownCodeFences(rawText)
         guard let innerData = cleaned.data(using: .utf8) else {
-            AppLog.error("Neon parse failed: UTF-8 conversion failed finishReason=\(extractFinishReason(from: data))")
-            throw GeminiClientError.malformedJSON
+            AppLog.error("Neon parse failed: UTF-8 conversion failed finishReason=\(finishReason)")
+            throw finishReason == "MAX_TOKENS" ? GeminiClientError.truncatedMaxTokens : GeminiClientError.malformedJSON
         }
         do {
             let decoded = try JSONDecoder().decode(StrategyDiagnosisReport.self, from: innerData)
             return (decoded, cleaned, promptTokens, thoughtsTokens, candidateTokens)
         } catch {
-            AppLog.error("Neon parse failed: finishReason=\(extractFinishReason(from: data)) error=\(error)")
+            AppLog.error("Neon parse failed: finishReason=\(finishReason) error=\(error)")
+            if finishReason == "MAX_TOKENS" {
+                throw GeminiClientError.truncatedMaxTokens
+            }
             throw GeminiClientError.malformedJSON
         }
     }
@@ -1167,16 +1183,23 @@ public final class GeminiClient: @unchecked Sendable {
     }
 
     private static func extractFirstTextPart(from data: Data) throws -> (String, Int, Int, Int) {
+        let finishReason = extractFinishReason(from: data)
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let candidates = root["candidates"] as? [[String: Any]],
               let first = candidates.first,
               let content = first["content"] as? [String: Any],
               let parts = content["parts"] as? [[String: Any]] else {
+            if finishReason == "MAX_TOKENS" {
+                throw GeminiClientError.truncatedMaxTokens
+            }
             throw GeminiClientError.emptyResponse
         }
         let nonThoughtText = parts.first(where: { ($0["thought"] as? Bool) != true && ($0["text"] as? String) != nil })?["text"] as? String
+        if nonThoughtText == nil && finishReason == "MAX_TOKENS" {
+            throw GeminiClientError.truncatedMaxTokens
+        }
         guard let text = nonThoughtText ?? parts.compactMap({ $0["text"] as? String }).first else {
-            throw GeminiClientError.emptyResponse
+            throw finishReason == "MAX_TOKENS" ? GeminiClientError.truncatedMaxTokens : GeminiClientError.emptyResponse
         }
         let usage = root["usageMetadata"] as? [String: Any] ?? [:]
         let promptTokens = (usage["promptTokenCount"] as? Int) ?? 0

@@ -4,12 +4,14 @@ import CoreGraphics
 import Foundation
 import LarkPredictCore
 
-/// Intercepts `⌘1/⌘2/⌘3`, `Esc`, `Tab`, and manual trigger `⌃⌥P` only when Lark is frontmost.
+/// Intercepts `⌘1/⌘2/⌘3` (and `⇧⌘1/2/3`), `Esc`, `Tab`, and manual trigger `⌃⌥P` only when Lark is frontmost.
+/// Also passively observes plain `Return`/`Enter` in Lark (never swallowing the key) to hide stale overlays and track post-click sends.
 final class HotkeyManager {
-    var onAdoptIndex: ((Int) -> Void)?
+    var onAdoptIndex: ((Int, Bool) -> Void)?
     var onDismiss: (() -> Void)?
     var onAcceptContinuation: (() -> Void)?
     var onManualTrigger: (() -> Void)?
+    var onLarkEnterPressed: (() -> Void)?
 
     private let lock = NSLock()
     private var enabled: Bool = true
@@ -152,6 +154,14 @@ final class HotkeyManager {
         let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
 
+        // Passively observe plain Return / keypad Enter in Lark (NEVER swallow the event).
+        if (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter) && flags.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+                self?.onLarkEnterPressed?()
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
         // Manual trigger: Ctrl + Option + P
         if keyCode == kVK_ANSI_P && flags == [.maskControl, .maskAlternate] {
             DispatchQueue.main.async { [weak self] in
@@ -180,8 +190,8 @@ final class HotkeyManager {
             return nil
         }
 
-        // Cmd+1 / Cmd+2 / Cmd+3 adopts suggestion
-        if flags == .maskCommand {
+        // Cmd+1/2/3 or Shift+Cmd+1/2/3 adopts suggestion (Shift toggles fill/send via AdoptPolicy)
+        if flags == .maskCommand || flags == [.maskCommand, .maskShift] {
             let idx: Int?
             switch keyCode {
             case kVK_ANSI_1: idx = 0
@@ -190,8 +200,9 @@ final class HotkeyManager {
             default: idx = nil
             }
             if let idx, idx < count {
+                let shiftHeld = flags.contains(.maskShift)
                 DispatchQueue.main.async { [weak self] in
-                    self?.onAdoptIndex?(idx)
+                    self?.onAdoptIndex?(idx, shiftHeld)
                 }
                 return nil
             }

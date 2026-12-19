@@ -27,6 +27,7 @@ struct AppStatusSnapshot: Codable, Sendable {
     let larkFrontmost: Bool
     let currentChatName: String
     let lastLatencyMs: Int?
+    let lastStageTimings: PredictionStageTimings?
     let cacheCount: Int
     let visualFallbackEnabled: Bool
     let typingContinuationEnabled: Bool
@@ -93,7 +94,11 @@ final class PredictionCoordinator {
     private var pendingUndoReaction: (eventId: String?, messageId: String, reactionId: String, emojiType: String)?
     private var lastPredictionAtByChat: [String: Date] = [:]
     private var lastLatencyMs: Int?
+    private var lastStageTimings: PredictionStageTimings?
     private var lastContextSource: String = ""
+    private var cachedOwnerProfile = OwnerProfile()
+    private var draftAdoptionTracker = DraftAdoptionTracker()
+    private var recentSelfSendGuard = RecentSelfSendGuard()
     private var lastTriggeredFingerprint: String = ""
     private var activeChatNameForTrigger: String = ""
     private var activeTriggerWasThread: Bool = false
@@ -117,7 +122,9 @@ final class PredictionCoordinator {
         policyVersion: Int,
         latencyMs: Int,
         modelName: String,
-        threadId: String?
+        threadId: String?,
+        contextMs: Int?,
+        visualMs: Int?
     )?
     private var reactionFeedbackTask: Task<Void, Never>?
     private var reconcileLoopTask: Task<Void, Never>?
@@ -259,7 +266,9 @@ final class PredictionCoordinator {
         warmKeychainStatusAsync()
         let warmChats = config.allowedChats
         Task { [weak self] in
-            await self?.contextProvider.warmChatIdCache(for: warmChats)
+            guard let self else { return }
+            self.cachedOwnerProfile = await self.contextProvider.currentOwnerProfile()
+            await self.contextProvider.warmChatIdCache(for: warmChats)
         }
         AppLog.info("LarkPredict coordinator started model=\(config.model) policy=v\(activePolicy.version) mockMode=\(config.mockMode)")
     }
@@ -616,6 +625,7 @@ final class PredictionCoordinator {
             larkFrontmost: axMonitor.isLarkFrontmost,
             currentChatName: currentSnapshot?.chatName ?? "",
             lastLatencyMs: lastLatencyMs,
+            lastStageTimings: lastStageTimings,
             cacheCount: cache.count,
             visualFallbackEnabled: config.visualFallbackEnabled,
             typingContinuationEnabled: config.typingContinuationEnabled,
@@ -712,9 +722,9 @@ final class PredictionCoordinator {
             self?.dismissCurrentOverlay()
         }
 
-        hotkeys.onAdoptIndex = { [weak self] index in
+        hotkeys.onAdoptIndex = { [weak self] index, shiftHeld in
             guard let self, index >= 0, index < self.currentSuggestions.count else { return }
-            self.adoptSuggestion(self.currentSuggestions[index], shiftHeld: false)
+            self.adoptSuggestion(self.currentSuggestions[index], shiftHeld: shiftHeld)
         }
 
         hotkeys.onDismiss = { [weak self] in
@@ -728,6 +738,10 @@ final class PredictionCoordinator {
 
         hotkeys.onManualTrigger = { [weak self] in
             self?.manualTrigger(forceRefresh: true)
+        }
+
+        hotkeys.onLarkEnterPressed = { [weak self] in
+            self?.handleLarkEnterPressed()
         }
     }
 
@@ -761,6 +775,19 @@ final class PredictionCoordinator {
         guard config.enabled, axMonitor.isLarkFrontmost else {
             cancelAllAndHide()
             return
+        }
+
+        let draftChatKey = currentDraftChatKey(for: snapshot)
+        switch draftAdoptionTracker.observeDraft(snapshot.draftText, chatKey: draftChatKey) {
+        case .abandoned(let abandonedEventId):
+            if telemetryStore.recordDraftAbandoned(eventId: abandonedEventId) {
+                AppLog.info("Pill fill draft cleared without Enter -> selectedThenAbandoned eventId=\(abandonedEventId)")
+                refreshEvolutionState()
+            }
+        case .likelySent(let sentEventId):
+            AppLog.info("Pill fill draft cleared after Enter -> awaiting reconciliation eventId=\(sentEventId)")
+        case .stayTracking, .cleared, .expired:
+            break
         }
 
         // If user has typed an unsent draft, switch to typing continuation mode (only if chat is allowed!)
@@ -798,7 +825,12 @@ final class PredictionCoordinator {
                     return
                 }
                 let owner = await self.contextProvider.currentOwnerProfile()
+                self.cachedOwnerProfile = owner
                 let recentMsgs = self.currentResolvedContext?.messages ?? []
+                let contPolicy = self.activePolicy.effectivePolicy(
+                    forChatId: self.currentResolvedContext?.chatId ?? "",
+                    chatName: snapshot.parentChatName.isEmpty ? snapshot.chatName : snapshot.parentChatName
+                )
                 await MainActor.run {
                     self.continuationEngine.handleDraftChanged(
                         chatName: snapshot.chatName,
@@ -807,8 +839,10 @@ final class PredictionCoordinator {
                         config: self.config,
                         owner: owner,
                         recentMessages: recentMsgs,
+                        chatToneNote: contPolicy.chatToneNote,
                         keychain: self.keychain,
-                        gemini: self.gemini
+                        gemini: self.gemini,
+                        openRouter: self.openRouter
                     ) { [weak self] expectedDraft, suffix in
                         guard let self,
                               self.axMonitor.isLarkFrontmost,
@@ -892,8 +926,37 @@ final class PredictionCoordinator {
 
         guard snapshot.contentFingerprint != lastTriggeredFingerprint else { return }
 
+        if recentSelfSendGuard.matchesJustSentTail(
+            chatKey: activeTriggerKey,
+            visibleMessages: snapshot.visibleMessages,
+            chatName: snapshot.chatName
+        ) {
+            lastTriggeredFingerprint = snapshot.contentFingerprint
+            selfMessageGate.noteKnownSelfLast(fingerprint: snapshot.contentFingerprint)
+            AppLog.info("Skipped post-send context fetch: AX tail matches just-sent draft")
+            return
+        }
+
         lastTriggeredFingerprint = snapshot.contentFingerprint
-        let debounceNs: UInt64 = (predictionTask != nil) ? 700_000_000 : 180_000_000
+        let knownChatType: String = {
+            if let resolved = currentResolvedContext {
+                let resolvedKey = resolved.isThread
+                    ? "thread:\(resolved.parentChatName.isEmpty ? resolved.chatName : resolved.parentChatName)"
+                    : resolved.chatName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if resolvedKey == activeTriggerKey {
+                    return resolved.chatType
+                }
+            }
+            return snapshot.isThread ? "thread" : "group"
+        }()
+        let axMentioned = BurstDebouncePolicy.detectOwnerMention(in: snapshot.visibleMessages, owner: cachedOwnerProfile)
+        let debounceMs = BurstDebouncePolicy.delayMilliseconds(
+            isChatSwitch: false,
+            chatType: knownChatType,
+            isOwnerMentioned: axMentioned,
+            isPredictionInFlight: predictionTask != nil
+        )
+        let debounceNs = UInt64(max(0, debounceMs)) * 1_000_000
         debounceTask?.cancel()
         debounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: debounceNs)
@@ -1065,11 +1128,35 @@ final class PredictionCoordinator {
                 forChatId: "",
                 chatName: snapshot.parentChatName.isEmpty ? snapshot.chatName : snapshot.parentChatName
             )
+            let wantReactionsForContext = self.config.emojiReactionsEnabled && prePolicy.reactionEnabled
+            let specPid: pid_t? = {
+                guard !isKnownSelfLast, swrHit == nil,
+                      self.config.visualFallbackEnabled,
+                      let pid = self.axMonitor.currentLarkPid else { return nil }
+                switch prePolicy.visualFallbackMode {
+                case .always: return pid
+                case .onMiss: return snapshot.hasRecentMediaOrCard ? pid : nil
+                case .off: return nil
+                }
+            }()
+            let prepClockStart = ContinuousClock.now
+            let specVisualTask: Task<(Data?, Int), Never>? = specPid.map { pid in
+                Task { [screenCapture = self.screenCapture] in
+                    let vStart = ContinuousClock.now
+                    let jpeg = await screenCapture.captureBottomChatJPEG(larkPid: pid)
+                    return (jpeg, Self.elapsedMs(since: vStart))
+                }
+            }
+            defer { specVisualTask?.cancel() }
+
+            let contextClockStart = ContinuousClock.now
             let resolved = await self.contextProvider.resolveContext(
                 axSnapshot: snapshot,
                 forceRefresh: forceRefresh,
-                messageLimit: prePolicy.maxContextMessages
+                messageLimit: prePolicy.maxContextMessages,
+                includeReactions: wantReactionsForContext
             )
+            let contextMs = Self.elapsedMs(since: contextClockStart)
             guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
 
             self.currentResolvedContext = resolved
@@ -1276,6 +1363,7 @@ final class PredictionCoordinator {
             }
 
             var visualJPEG: Data? = nil
+            var visualMs: Int? = nil
             let shouldCaptureVisual: Bool
             switch effectivePolicy.visualFallbackMode {
             case .off:
@@ -1285,10 +1373,24 @@ final class PredictionCoordinator {
             case .onMiss:
                 shouldCaptureVisual = self.config.visualFallbackEnabled && resolved.shouldAttachVisualFallback
             }
-            if shouldCaptureVisual,
-               let pid = self.axMonitor.currentLarkPid {
-                visualJPEG = await self.screenCapture.captureBottomChatJPEG(larkPid: pid)
+            if shouldCaptureVisual {
+                if let specTask = specVisualTask {
+                    let specRes = await specTask.value
+                    visualJPEG = specRes.0
+                    if visualJPEG != nil {
+                        visualMs = specRes.1
+                    }
+                } else if let pid = self.axMonitor.currentLarkPid {
+                    let visStart = ContinuousClock.now
+                    visualJPEG = await self.screenCapture.captureBottomChatJPEG(larkPid: pid)
+                    if visualJPEG != nil {
+                        visualMs = Self.elapsedMs(since: visStart)
+                    }
+                }
+            } else {
+                specVisualTask?.cancel()
             }
+            let prepTotalMs = Self.elapsedMs(since: prepClockStart)
             guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
 
             // Guardrail: never call LLM when we have 0 real messages AND no screenshot attachment
@@ -1306,6 +1408,7 @@ final class PredictionCoordinator {
             }
 
             let owner = await self.contextProvider.currentOwnerProfile()
+            self.cachedOwnerProfile = owner
             guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
 
             let systemPrompt = PromptBuilder.buildReplySystemInstruction(
@@ -1438,23 +1541,64 @@ final class PredictionCoordinator {
                         }
 
                         if let existingEventId = self.activeShownEventId {
-                            self.telemetryStore.updateShownReactions(eventId: existingEventId, shownReactions: filtered.map(\.emojiType))
+                            self.telemetryStore.updateShownReactions(
+                                eventId: existingEventId,
+                                shownReactions: filtered.map(\.emojiType),
+                                reactionMs: rxElapsedMs
+                            )
+                            if let prevTimings = self.lastStageTimings {
+                                self.lastStageTimings = PredictionStageTimings(
+                                    contextMs: prevTimings.contextMs,
+                                    visualMs: prevTimings.visualMs,
+                                    llmMs: prevTimings.llmMs,
+                                    reactionMs: rxElapsedMs
+                                )
+                            }
                         } else if !filtered.isEmpty {
                             if self.dualTrackImpressionNotedGen != gen {
                                 self.dualTrackImpressionNotedGen = gen
                                 self.noteShown(key, chatId: resolved.chatId, chatType: resolved.chatType, policy: effectivePolicy, manual: manual)
                             }
-                            self.fastReactionContext = (
-                                chatId: resolved.chatId,
-                                chatName: resolved.chatName,
-                                chatType: resolved.chatType,
-                                lastMessageId: resolved.lastMessageId,
-                                incomingText: incomingSnippet,
-                                policyVersion: effectivePolicy.policyVersion,
-                                latencyMs: rxElapsedMs,
-                                modelName: rxModelName,
-                                threadId: resolved.threadId
-                            )
+                            if self.dualTrackState.text == .failed {
+                                // Track A already failed while Track B succeeded -> materialize reaction-only telemetry immediately.
+                                let rxTimings = PredictionStageTimings(
+                                    contextMs: contextMs,
+                                    visualMs: visualMs,
+                                    llmMs: nil,
+                                    reactionMs: rxElapsedMs
+                                )
+                                self.lastStageTimings = rxTimings
+                                self.recordTelemetryRawShown(
+                                    policyVersion: effectivePolicy.policyVersion,
+                                    chatId: resolved.chatId,
+                                    chatName: resolved.chatName,
+                                    chatType: resolved.chatType,
+                                    triggerSource: "reaction-only",
+                                    lastIncomingMsgId: resolved.lastMessageId,
+                                    incomingText: incomingSnippet,
+                                    pills: [],
+                                    shownReactions: filtered.map(\.emojiType),
+                                    latencyMs: prepTotalMs + rxElapsedMs,
+                                    modelName: rxModelName,
+                                    threadId: resolved.threadId,
+                                    stageTimings: rxTimings
+                                )
+                                self.fastReactionContext = nil
+                            } else {
+                                self.fastReactionContext = (
+                                    chatId: resolved.chatId,
+                                    chatName: resolved.chatName,
+                                    chatType: resolved.chatType,
+                                    lastMessageId: resolved.lastMessageId,
+                                    incomingText: incomingSnippet,
+                                    policyVersion: effectivePolicy.policyVersion,
+                                    latencyMs: rxElapsedMs,
+                                    modelName: rxModelName,
+                                    threadId: resolved.threadId,
+                                    contextMs: contextMs,
+                                    visualMs: visualMs
+                                )
+                            }
                         }
 
                         self.renderDualTrackOverlay(fallbackSnapshot: snapshot)
@@ -1496,24 +1640,45 @@ final class PredictionCoordinator {
                 guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
 
                 // Zero waiting & zero cancelling of the independent reaction track!
+                let earlyReactionMs = self.fastReactionContext?.latencyMs
+                let endToEndLatencyMs = prepTotalMs + result.metrics.elapsedMs
+                let stageTimings = PredictionStageTimings(
+                    contextMs: contextMs,
+                    visualMs: visualMs,
+                    llmMs: result.metrics.elapsedMs,
+                    reactionMs: earlyReactionMs
+                )
+                let incomingForSanitizer = Self.selectCleanIncomingSnippet(
+                    messages: resolved.messages,
+                    axFallback: snapshot.visibleMessages
+                )
+                let sanitized = SuggestionSanitizer.sanitize(
+                    result.suggestions,
+                    maxReplyChars: effectivePolicy.maxReplyChars,
+                    incomingText: incomingForSanitizer,
+                    limit: 3
+                )
+                let finalSuggestions = sanitized.isEmpty ? result.suggestions : sanitized
+
                 self.predictionTask = nil
                 self.fastReactionContext = nil
-                self.lastLatencyMs = result.metrics.elapsedMs
+                self.lastLatencyMs = endToEndLatencyMs
+                self.lastStageTimings = stageTimings
                 self.lastPredictionAtByChat[effectiveConversationKey] = Date()
 
                 let readyReactions = self.dualTrackState.reactions
-                self.currentSuggestions = result.suggestions
-                self.dualTrackState.text = .ready(result.suggestions, usedVisual: visualJPEG != nil)
+                self.currentSuggestions = finalSuggestions
+                self.dualTrackState.text = .ready(finalSuggestions, usedVisual: visualJPEG != nil)
                 self.cache.set(
                     cacheKey,
-                    suggestions: result.suggestions,
+                    suggestions: finalSuggestions,
                     reactions: readyReactions,
                     usedVisualContext: visualJPEG != nil
                 )
                 if !resolved.isLastMessageFromSelf {
                     self.cache.setByFingerprint(
                         fpKey,
-                        suggestions: result.suggestions,
+                        suggestions: finalSuggestions,
                         reactions: readyReactions,
                         usedVisualContext: visualJPEG != nil,
                         chatId: resolved.chatId,
@@ -1533,19 +1698,49 @@ final class PredictionCoordinator {
                     axSnapshot: snapshot,
                     policyVersion: effectivePolicy.policyVersion,
                     triggerSource: manual ? "manual-live" : "auto-live",
-                    pills: result.suggestions.map(\.text),
+                    pills: finalSuggestions.map(\.text),
                     shownReactions: readyReactions.map(\.emojiType),
-                    latencyMs: result.metrics.elapsedMs,
-                    modelName: self.config.model
+                    latencyMs: endToEndLatencyMs,
+                    modelName: self.config.model,
+                    stageTimings: stageTimings
                 )
                 self.renderDualTrackOverlay(fallbackSnapshot: snapshot)
-                AppLog.info("Text track ready source=\(swrHit != nil ? "swr-refresh-live" : "live") count=\(result.suggestions.count) reactionsReady=\(readyReactions.count) reactionPending=\(self.dualTrackState.reaction == .loading)")
+                AppLog.info("Text track ready source=\(swrHit != nil ? "swr-refresh-live" : "live") count=\(finalSuggestions.count) reactionsReady=\(readyReactions.count) reactionPending=\(self.dualTrackState.reaction == .loading) totalMs=\(endToEndLatencyMs) stages(ctx=\(contextMs)ms,vis=\(visualMs.map { "\($0)ms" } ?? "skip"),llm=\(result.metrics.elapsedMs)ms,rx=\(earlyReactionMs.map { "\($0)ms" } ?? "pending"))")
             } catch where CancellationCheck.isCancelled(error) {
                 return
             } catch {
                 guard gen == self.predictionGeneration else { return }
                 self.predictionTask = nil
                 self.dualTrackState.text = .failed
+                // Dual-track telemetry completeness: if Track B droplets survive after Track A fails,
+                // materialize the reaction-only shown event so dismiss/ignore/click is never leaked.
+                if self.activeShownEventId == nil,
+                   let fastCtx = self.fastReactionContext,
+                   !self.dualTrackState.reactions.isEmpty {
+                    let rxTimings = PredictionStageTimings(
+                        contextMs: fastCtx.contextMs,
+                        visualMs: fastCtx.visualMs,
+                        llmMs: nil,
+                        reactionMs: fastCtx.latencyMs
+                    )
+                    self.lastStageTimings = rxTimings
+                    self.recordTelemetryRawShown(
+                        policyVersion: fastCtx.policyVersion,
+                        chatId: fastCtx.chatId,
+                        chatName: fastCtx.chatName,
+                        chatType: fastCtx.chatType,
+                        triggerSource: "reaction-only",
+                        lastIncomingMsgId: fastCtx.lastMessageId,
+                        incomingText: fastCtx.incomingText,
+                        pills: [],
+                        shownReactions: self.dualTrackState.reactions.map(\.emojiType),
+                        latencyMs: prepTotalMs + fastCtx.latencyMs,
+                        modelName: fastCtx.modelName,
+                        threadId: fastCtx.threadId,
+                        stageTimings: rxTimings
+                    )
+                    self.fastReactionContext = nil
+                }
                 AppLog.error("Text track failed (reaction track unaffected): \(error.localizedDescription)")
                 self.renderDualTrackOverlay(fallbackSnapshot: snapshot)
             }
@@ -1716,7 +1911,13 @@ final class PredictionCoordinator {
                 shownReactions: currentReactions.map(\.emojiType),
                 latencyMs: fastCtx.latencyMs,
                 modelName: fastCtx.modelName,
-                threadId: fastCtx.threadId
+                threadId: fastCtx.threadId,
+                stageTimings: PredictionStageTimings(
+                    contextMs: fastCtx.contextMs,
+                    visualMs: fastCtx.visualMs,
+                    llmMs: nil,
+                    reactionMs: fastCtx.latencyMs
+                )
             )
             eventId = newEventId
             activeShownEventId = newEventId
@@ -1843,6 +2044,7 @@ final class PredictionCoordinator {
             shiftClickSendEnabled: config.shiftClickSendEnabled
         )
         var sendResultHandler: ((Bool) -> Void)?
+        let draftChatKey = currentDraftChatKey(for: currentSnapshot)
         if let eventId = activeShownEventId {
             let idx = currentSuggestions.firstIndex(where: { $0.id == suggestion.id }) ?? 0
             let chosenText = suggestion.text
@@ -1852,14 +2054,36 @@ final class PredictionCoordinator {
                 chosenText: chosenText,
                 shiftUsed: false
             )
-            sendResultHandler = { [telemetryStore] sent in
-                guard sent else { return }
-                telemetryStore.recordPillClicked(
+            if !shouldSend {
+                draftAdoptionTracker.beginTracking(
                     eventId: eventId,
-                    chosenIndex: idx,
-                    chosenText: chosenText,
-                    shiftUsed: true
+                    chatKey: draftChatKey,
+                    pastedText: chosenText
                 )
+            } else {
+                draftAdoptionTracker.reset()
+            }
+            sendResultHandler = { [weak self, telemetryStore] sent in
+                if sent {
+                    telemetryStore.recordPillClicked(
+                        eventId: eventId,
+                        chosenIndex: idx,
+                        chosenText: chosenText,
+                        shiftUsed: true
+                    )
+                    Task { @MainActor [weak self] in
+                        self?.draftAdoptionTracker.reset()
+                        self?.recentSelfSendGuard.noteSent(chatKey: draftChatKey, draftText: chosenText)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.draftAdoptionTracker.beginTracking(
+                            eventId: eventId,
+                            chatKey: draftChatKey,
+                            pastedText: chosenText
+                        )
+                    }
+                }
             }
             activeShownEventId = nil
         }
@@ -1880,16 +2104,70 @@ final class PredictionCoordinator {
     }
 
     private func acceptContinuation(_ suffix: String) {
+        // Safety redline: Tab continuation ONLY pastes at the active caret (never clicks mid-box, never auto-sends).
         paster.paste(
             text: suffix,
             intoLarkPid: axMonitor.currentLarkPid,
             inputElement: axMonitor.latestInputElement,
             inputBoxFrameCG: axMonitor.latestInputFrameCG,
-            sendEnterAfterPaste: false
+            sendEnterAfterPaste: false,
+            preserveCaret: true
         )
         currentContinuation = nil
         overlay.hide()
         syncHotkeyState()
+    }
+
+    private func handleLarkEnterPressed() {
+        let snap = currentSnapshot
+        let trimmedDraft = snap?.draftText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isInputFocused = snap?.isInputFocused ?? false
+        // Guard against Enter in Cmd+K quick switcher, sidebar search, or modal dialogs when composer is unfocused & empty.
+        guard isInputFocused || !trimmedDraft.isEmpty || draftAdoptionTracker.activeEventId != nil else {
+            return
+        }
+        let chatKey = currentDraftChatKey(for: snap)
+        if !trimmedDraft.isEmpty {
+            recentSelfSendGuard.noteSent(chatKey: chatKey, draftText: trimmedDraft)
+        }
+        draftAdoptionTracker.noteEnterPressed(chatKey: chatKey)
+        if let chatId = currentResolvedContext?.chatId, !chatId.isEmpty {
+            quietTracker.reset(chatId)
+        }
+        continuationEngine.cancel()
+        currentContinuation = nil
+        debounceTask?.cancel()
+        if reactionFeedbackTask == nil && (overlay.isVisible || predictionTask != nil || fastReactionTask != nil) {
+            predictionGeneration &+= 1
+            predictionTask?.cancel()
+            predictionTask = nil
+            fastReactionTask?.cancel()
+            fastReactionTask = nil
+            dualTrackState = DualTrackOverlayState()
+            fastReactionContext = nil
+            activeImpression = nil
+            activeShownEventId = nil
+            currentSuggestions = []
+            currentReactions = []
+            currentReactionTargetMessageId = ""
+            overlay.hide()
+            syncHotkeyState()
+            AppLog.info("Overlay hidden immediately on Lark Enter send")
+        }
+    }
+
+    private func currentDraftChatKey(for snapshot: AXChatSnapshot?) -> String {
+        guard let snapshot else { return activeChatNameForTrigger }
+        let trimmed = snapshot.chatName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if snapshot.isThread {
+            return "thread:\(snapshot.parentChatName.isEmpty ? trimmed : snapshot.parentChatName)"
+        }
+        return trimmed
+    }
+
+    private static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
+        let d = start.duration(to: .now)
+        return max(0, Int(d.components.seconds * 1000) + Int(d.components.attoseconds / 1_000_000_000_000_000))
     }
 
     private func dismissCurrentOverlay() {
@@ -1962,7 +2240,8 @@ final class PredictionCoordinator {
         pills: [String],
         shownReactions: [String] = [],
         latencyMs: Int,
-        modelName: String
+        modelName: String,
+        stageTimings: PredictionStageTimings? = nil
     ) {
         let incoming = Self.selectCleanIncomingSnippet(
             messages: resolved.messages,
@@ -1980,7 +2259,8 @@ final class PredictionCoordinator {
             shownReactions: shownReactions,
             latencyMs: latencyMs,
             modelName: modelName,
-            threadId: resolved.threadId
+            threadId: resolved.threadId,
+            stageTimings: stageTimings
         )
     }
 
@@ -1996,7 +2276,8 @@ final class PredictionCoordinator {
         shownReactions: [String] = [],
         latencyMs: Int,
         modelName: String,
-        threadId: String? = nil
+        threadId: String? = nil,
+        stageTimings: PredictionStageTimings? = nil
     ) {
         activeShownEventId = telemetryStore.recordShown(
             policyVersion: policyVersion,
@@ -2010,7 +2291,8 @@ final class PredictionCoordinator {
             shownReactions: shownReactions,
             latencyMs: latencyMs,
             modelName: modelName,
-            threadId: threadId
+            threadId: threadId,
+            stageTimings: stageTimings
         )
         refreshEvolutionState()
     }
@@ -2039,7 +2321,7 @@ final class PredictionCoordinator {
             : nil
         var fetchedByChat: [String: [ChatMessage]] = [:]
         var matches: [String: ReconcileMatcher.Result] = [:]
-        let consumed = telemetryStore.matchedSentMessageIds()
+        var consumed = telemetryStore.matchedSentMessageIds()
         var fetchedReactionsByMsg: [String: [MessageReactionRecord]] = [:]
 
         for item in pending {
@@ -2056,11 +2338,70 @@ final class PredictionCoordinator {
                 fetchedByChat[fetchKey] = liveMsgs
                 messages = liveMsgs
                 let group = allPending.filter { $0.chatId == item.chatId && $0.threadId == item.threadId }
-                matches.merge(ReconcileMatcher.match(events: group, messages: messages, owner: owner,
-                                                     consumed: consumed, now: now)) { _, new in new }
+                let groupMatches = ReconcileMatcher.match(
+                    events: group,
+                    messages: messages,
+                    owner: owner,
+                    consumed: consumed,
+                    now: now
+                )
+                for (_, res) in groupMatches {
+                    if case .matched(let reply) = res {
+                        consumed.insert(reply.id)
+                    }
+                }
+                matches.merge(groupMatches) { _, new in new }
             }
 
             let incomingMsg = messages.first(where: { $0.id == item.lastIncomingMsgId })
+            // ER-2026-03 Part 2: Main-chat event whose incoming message spawned a thread (`incomingMsg.threadId`) ->
+            // check inside that thread if the user replied via "Reply in Thread" instead of the main timeline.
+            if item.threadId == nil,
+               let spawnedTid = incomingMsg?.threadId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               spawnedTid.hasPrefix("omt_") || spawnedTid.hasPrefix("om_") {
+                let currentResult = matches[item.eventId]
+                let needsThreadCheck: Bool
+                switch currentResult {
+                case .matched, .superseded:
+                    needsThreadCheck = false
+                case .pending, .selectedUnverified, .unmatched, nil:
+                    needsThreadCheck = true
+                }
+                if needsThreadCheck {
+                    let threadKey = "\(item.chatId)|\(spawnedTid)"
+                    let threadMsgs: [ChatMessage]
+                    if let cachedThread = fetchedByChat[threadKey] {
+                        threadMsgs = cachedThread
+                    } else {
+                        let liveThread = await contextProvider.fetchRecentMessagesDirect(
+                            chatId: item.chatId,
+                            threadId: spawnedTid,
+                            limit: 20
+                        )
+                        fetchedByChat[threadKey] = liveThread
+                        threadMsgs = liveThread
+                    }
+                    if !threadMsgs.isEmpty {
+                        var combined = threadMsgs
+                        if let incomingMsg, !combined.contains(where: { $0.id == incomingMsg.id }) {
+                            combined.insert(incomingMsg, at: 0)
+                        }
+                        let threadMatches = ReconcileMatcher.match(
+                            events: [item],
+                            messages: combined,
+                            owner: owner,
+                            consumed: consumed,
+                            now: now
+                        )
+                        if case .matched(let threadReply) = threadMatches[item.eventId] {
+                            consumed.insert(threadReply.id)
+                            matches[item.eventId] = .matched(threadReply)
+                            AppLog.info("Reconciled main-chat event via spawned thread eventId=\(item.eventId) threadId=\(spawnedTid)")
+                        }
+                    }
+                }
+            }
+
             let ownerSent: ChatMessage?
             switch matches[item.eventId] {
             case .matched(let reply):

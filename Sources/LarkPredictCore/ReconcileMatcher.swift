@@ -40,10 +40,17 @@ public enum ReconcileMatcher {
             let incoming = messages.first { $0.id == item.lastIncomingMsgId }
             if let range = window(item, incoming: incoming),
                let reply = candidates.first(where: {
-                   $0.id != item.lastIncomingMsgId && range.contains($0.createdAt)
+                   let threadMatches: Bool
+                   if let replyTid = $0.threadId, !replyTid.isEmpty {
+                       threadMatches = (replyTid == item.threadId)
+                           || (item.threadId == nil && incoming?.threadId == replyTid)
+                   } else {
+                       threadMatches = true
+                   }
+                   return $0.id != item.lastIncomingMsgId && range.contains($0.createdAt)
                        && item.shownAt.timeIntervalSince1970 <= $0.createdAt + 3
                        && ($0.chatId.isEmpty || $0.chatId == item.chatId)
-                       && ($0.threadId == nil || $0.threadId == item.threadId)
+                       && threadMatches
                }) {
                 results[item.eventId] = claimed.insert(reply.id).inserted ? .matched(reply) : .superseded
             } else if item.chosenIndex != nil && !item.shiftUsed {

@@ -288,6 +288,30 @@ public struct OwnerProfile: Codable, Equatable, Sendable {
     }
 }
 
+/// Stage-by-stage latency breakdown for a single prediction cycle (`ENG-002`).
+public struct PredictionStageTimings: Codable, Equatable, Sendable {
+    public let contextMs: Int?
+    public let visualMs: Int?
+    public let llmMs: Int?
+    public let reactionMs: Int?
+
+    public init(
+        contextMs: Int? = nil,
+        visualMs: Int? = nil,
+        llmMs: Int? = nil,
+        reactionMs: Int? = nil
+    ) {
+        self.contextMs = contextMs.map { max(0, $0) }
+        self.visualMs = visualMs.map { max(0, $0) }
+        self.llmMs = llmMs.map { max(0, $0) }
+        self.reactionMs = reactionMs.map { max(0, $0) }
+    }
+
+    public var hasAny: Bool {
+        contextMs != nil || visualMs != nil || llmMs != nil || reactionMs != nil
+    }
+}
+
 /// Performance and token telemetry for a single Gemini inference request (never includes message text or secrets).
 public struct PredictionMetrics: Codable, Equatable, Sendable {
     public let model: String

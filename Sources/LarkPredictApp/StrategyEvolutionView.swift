@@ -35,6 +35,7 @@ struct StrategyEvolutionView: View {
         larkFrontmost: false,
         currentChatName: "",
         lastLatencyMs: nil,
+        lastStageTimings: nil,
         cacheCount: 0,
         visualFallbackEnabled: true,
         typingContinuationEnabled: true,
@@ -254,6 +255,19 @@ struct StrategyEvolutionView: View {
                         value: topEmojis.isEmpty ? "暂无" : topEmojis,
                         subtitle: "统计自未出水滴或命中表态"
                     )
+                }
+
+                if summary.avgLatencyMs > 0 {
+                    WashiHairline()
+                    HStack(spacing: 8) {
+                        Text("平均耗时")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(LiquidGlassTokens.inkMuted(for: colorScheme))
+                        Text(formatStageLatencyLine(summary))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(LiquidGlassTokens.inkSecondary(for: colorScheme))
+                        Spacer()
+                    }
                 }
 
                 if !summary.perChatStats.isEmpty {
@@ -644,6 +658,18 @@ struct StrategyEvolutionView: View {
             noticeMessage = err.localizedDescription
         }
         reloadAll()
+    }
+
+    private func formatStageLatencyLine(_ s: TelemetrySummary) -> String {
+        func sec(_ ms: Int) -> String {
+            ms >= 1000 ? String(format: "%.1fs", Double(ms) / 1000.0) : "\(ms)ms"
+        }
+        var parts: [String] = ["总 \(sec(s.avgLatencyMs))"]
+        if s.avgContextMs > 0 { parts.append("读上下文 \(sec(s.avgContextMs))") }
+        if s.avgVisualMs > 0 { parts.append("截图 \(sec(s.avgVisualMs))") }
+        if s.avgLlmMs > 0 { parts.append("生成 \(sec(s.avgLlmMs))") }
+        if s.avgReactionMs > 0 { parts.append("表情 \(sec(s.avgReactionMs))") }
+        return parts.joined(separator: " · ")
     }
 
     private static func shortDate(_ date: Date) -> String {
