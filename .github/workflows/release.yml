@@ -239,8 +239,23 @@ jobs:
             --target "$TARGET_SHA"
             --mac-zip "$MAC_ZIP"
             --win-zip "$WIN_ZIP"
-            --notes-file "artifacts/notes.txt"
           )
+
+          WIN_NOTES_DOC="docs/releases/${RELEASE_TAG}-windows.txt"
+          MAC_NOTES_DOC="docs/releases/${RELEASE_TAG}-macos.txt"
+          SHARED_NOTES_DOC="docs/releases/${RELEASE_TAG}.txt"
+          if [[ -f "$SHARED_NOTES_DOC" ]]; then
+            RELEASE_ARGS+=(--notes-file "$SHARED_NOTES_DOC")
+          else
+            RELEASE_ARGS+=(--notes-file "artifacts/notes.txt")
+          fi
+          if [[ -f "$WIN_NOTES_DOC" ]]; then
+            RELEASE_ARGS+=(--win-notes-file "$WIN_NOTES_DOC")
+          fi
+          if [[ -f "$MAC_NOTES_DOC" ]]; then
+            RELEASE_ARGS+=(--mac-notes-file "$MAC_NOTES_DOC")
+          fi
+
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             RELEASE_ARGS+=(--prerelease)
           fi

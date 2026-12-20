@@ -8,7 +8,7 @@ export TMPDIR="${TMPDIR:-/tmp}"
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-module-cache}"
 
 APP_NAME="LarkPredict"
-APP_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "0.2.0")"
+APP_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "0.2.1")"
 BUNDLE_ID="${LARK_PREDICT_BUNDLE_ID:-com.oscarchn.lark-predict}"
 INSTALL_APP="$HOME/Applications/$APP_NAME.app"
 BUILD_APP="$ROOT_DIR/build/$APP_NAME.app"

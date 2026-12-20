@@ -183,7 +183,7 @@ public enum UpdateCheckStatus: Equatable, Sendable {
 }
 
 public enum UpdateChecker {
-    public static let fallbackVersion = "0.2.0"
+    public static let fallbackVersion = "0.2.1"
     public static let defaultManifestURL = URL(string: "https://github.com/Oscarchn/lark-predict/releases/latest/download/manifest.json")!
     public static let defaultUpgradeCommand = "git -C ~/Projects/lark-predict pull && ~/Projects/lark-predict/scripts/build_and_install.sh"
 
