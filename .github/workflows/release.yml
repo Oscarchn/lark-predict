@@ -1,0 +1,269 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ${{ startsWith(github.ref, 'refs/tags/') && format('release-tag-{0}', github.ref_name) || 'release-main-preview' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_title: ${{ steps.meta.outputs.release_title }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      update_tag: ${{ steps.meta.outputs.update_tag }}
+      prune_old_assets: ${{ steps.meta.outputs.prune_old_assets }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compute version and release channel
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Tag '$TAG_NAME' is not a valid SemVer tag (expected vMAJOR.MINOR.PATCH[-prerelease])."
+              exit 1
+            fi
+            VERSION="${TAG_NAME#v}"
+            RELEASE_TAG="$TAG_NAME"
+            RELEASE_TITLE="LarkPredict ${TAG_NAME}"
+            if [[ "$VERSION" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+            UPDATE_TAG="false"
+            PRUNE_OLD_ASSETS="false"
+          else
+            RAW_VER="$(tr -d '[:space:]' < VERSION)"
+            CORE_VER="${RAW_VER%%-*}"
+            if [[ ! "$CORE_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::VERSION file does not contain a valid SemVer core version: '$RAW_VER'"
+              exit 1
+            fi
+            IFS='.' read -r MAJ MIN PAT <<< "$CORE_VER"
+            if git rev-parse -q --verify "refs/tags/v${CORE_VER}" >/dev/null 2>&1; then
+              NEXT_VER="${MAJ}.${MIN}.$((PAT + 1))"
+            else
+              NEXT_VER="${CORE_VER}"
+            fi
+            VERSION="${NEXT_VER}-preview.${GITHUB_RUN_NUMBER}.g${SHORT_SHA}"
+            RELEASE_TAG="preview"
+            RELEASE_TITLE="LarkPredict Preview (main @ ${SHORT_SHA})"
+            IS_PRERELEASE="true"
+            UPDATE_TAG="true"
+            PRUNE_OLD_ASSETS="true"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "release_title=${RELEASE_TITLE}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "update_tag=${UPDATE_TAG}"
+            echo "prune_old_assets=${PRUNE_OLD_ASSETS}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release metadata:"
+          echo "  version          = ${VERSION}"
+          echo "  release_tag      = ${RELEASE_TAG}"
+          echo "  release_title    = ${RELEASE_TITLE}"
+          echo "  is_prerelease    = ${IS_PRERELEASE}"
+          echo "  update_tag       = ${UPDATE_TAG}"
+          echo "  prune_old_assets = ${PRUNE_OLD_ASSETS}"
+
+  build-macos:
+    name: Build macOS Package
+    needs: prepare
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Show macOS toolchain info
+        shell: bash
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Test, build, and package macOS app via release.sh
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./scripts/release.sh "$RELEASE_VERSION" --mac-only
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-zip
+          path: dist-release/v${{ needs.prepare.outputs.version }}/LarkPredict-macOS-v${{ needs.prepare.outputs.version }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: Build Windows Package
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build, self-test, and package Windows executable
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          ./windows-mvp/build_win_local.ps1 `
+            -Version "$env:RELEASE_VERSION" `
+            -Flavor public `
+            -OutputDir dist-win
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-zip
+          path: dist-win/LarkPredict-Win-v${{ needs.prepare.outputs.version }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-zip
+          path: artifacts/macos
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-zip
+          path: artifacts/windows
+
+      - name: Generate release notes from git history
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true)" == "tag" ]]; then
+              TAG_BODY="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" | sed '/^[[:space:]]*$/d' || true)"
+            else
+              TAG_BODY=""
+            fi
+            if [[ -n "$TAG_BODY" ]]; then
+              printf '%s\n' "$TAG_BODY" > artifacts/notes.txt
+            else
+              PREV_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' HEAD^ 2>/dev/null || true)"
+              if [[ -n "$PREV_TAG" ]]; then
+                git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:%s -n 30 > artifacts/notes.txt || true
+              else
+                git log -n 15 --no-merges --pretty=format:%s HEAD > artifacts/notes.txt || true
+              fi
+            fi
+          else
+            PREV_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' HEAD 2>/dev/null || true)"
+            if [[ -n "$PREV_TAG" ]]; then
+              git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:%s -n 15 > artifacts/notes.txt || true
+            else
+              git log -n 10 --no-merges --pretty=format:%s HEAD > artifacts/notes.txt || true
+            fi
+          fi
+
+          if [[ ! -s artifacts/notes.txt ]]; then
+            git log -n 1 --pretty=format:%s HEAD > artifacts/notes.txt
+          fi
+
+          echo "==> Generated release notes input:"
+          cat artifacts/notes.txt
+
+      - name: Generate manifest, SHA256SUMS, and publish release via release.sh
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RELEASE_TITLE: ${{ needs.prepare.outputs.release_title }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          UPDATE_TAG: ${{ needs.prepare.outputs.update_tag }}
+          PRUNE_OLD_ASSETS: ${{ needs.prepare.outputs.prune_old_assets }}
+        run: |
+          set -euo pipefail
+          MAC_ZIP="artifacts/macos/LarkPredict-macOS-v${RELEASE_VERSION}.zip"
+          WIN_ZIP="artifacts/windows/LarkPredict-Win-v${RELEASE_VERSION}.zip"
+
+          RELEASE_ARGS=(
+            "$RELEASE_VERSION"
+            --publish
+            --no-sync-version
+            --repo "$REPO"
+            --tag "$RELEASE_TAG"
+            --title "$RELEASE_TITLE"
+            --target "$TARGET_SHA"
+            --mac-zip "$MAC_ZIP"
+            --win-zip "$WIN_ZIP"
+            --notes-file "artifacts/notes.txt"
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+          if [[ "$UPDATE_TAG" == "true" ]]; then
+            RELEASE_ARGS+=(--update-tag)
+          fi
+          if [[ "$PRUNE_OLD_ASSETS" == "true" ]]; then
+            RELEASE_ARGS+=(--prune-old-assets)
+          fi
+
+          ./scripts/release.sh "${RELEASE_ARGS[@]}"
+
+          OUT_DIR="dist-release/v${RELEASE_VERSION}"
+          {
+            echo "### Published Release \`${RELEASE_TAG}\`"
+            echo ""
+            echo "- **Version**: \`${RELEASE_VERSION}\`"
+            echo "- **Pre-release**: \`${IS_PRERELEASE}\`"
+            echo "- **Commit**: \`${TARGET_SHA}\`"
+            echo "- **URL**: https://github.com/${REPO}/releases/tag/${RELEASE_TAG}"
+            echo ""
+            echo "#### SHA256SUMS.txt"
+            echo '```'
+            cat "${OUT_DIR}/SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

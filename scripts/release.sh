@@ -4,6 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
+PYTHON_BIN="/usr/bin/python3"
+if [[ ! -x "$PYTHON_BIN" ]]; then
+  PYTHON_BIN="$(command -v python3)"
+fi
+
 usage() {
   cat <<'EOF'
 Usage:
@@ -13,6 +18,14 @@ Options:
   --dry-run                Build artifacts & manifest.json locally under dist-release/v<ver>/ (default)
   --publish                Also publish/upload assets to GitHub Releases via `gh release create`
   --repo <owner/name>      GitHub repo slug (default: Oscarchn/lark-predict)
+  --tag <tag>              GitHub Release tag (default: v<ver>; e.g. preview for rolling prerelease)
+  --title <title>          GitHub Release title (default: LarkPredict <tag>)
+  --target <ref>           Target commit SHA or branch when creating/updating release tag
+  --prerelease             Publish as GitHub prerelease (--prerelease --latest=false; never latest)
+  --update-tag             Move existing rolling tag ref to --target (requires --prerelease)
+  --prune-old-assets       Remove stale release assets not in current upload set (for rolling releases)
+  --mac-only               Build only LarkPredict-macOS-v<ver>.zip and exit (for parallel CI jobs)
+  --no-sync-version        Skip mutating VERSION / AssemblyInfo.cs / ModelsAndConfig.cs in working tree
   --flavor <public|internal> Windows build flavor (default: public)
   --min-supported <ver>    Set minSupportedVersion in manifest.json (default: 0.1.0)
   --paused                 Mark manifest.json with "paused": true (emergency stop)
@@ -39,6 +52,14 @@ EOF
 VERSION_ARG=""
 DO_PUBLISH=false
 REPO="Oscarchn/lark-predict"
+RELEASE_TAG=""
+RELEASE_TITLE=""
+TARGET_REF=""
+IS_PRERELEASE=false
+UPDATE_TAG=false
+PRUNE_OLD_ASSETS=false
+MAC_ONLY=false
+SYNC_VERSION=true
 FLAVOR="public"
 MIN_SUPPORTED="0.1.0"
 PAUSED=false
@@ -55,6 +76,14 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DO_PUBLISH=false ;;
     --publish) DO_PUBLISH=true ;;
     --repo) shift; REPO="${1:?Missing value for --repo}" ;;
+    --tag) shift; RELEASE_TAG="${1:?Missing value for --tag}" ;;
+    --title) shift; RELEASE_TITLE="${1:?Missing value for --title}" ;;
+    --target) shift; TARGET_REF="${1:?Missing value for --target}" ;;
+    --prerelease) IS_PRERELEASE=true ;;
+    --update-tag) UPDATE_TAG=true ;;
+    --prune-old-assets) PRUNE_OLD_ASSETS=true ;;
+    --mac-only) MAC_ONLY=true ;;
+    --no-sync-version) SYNC_VERSION=false ;;
     --flavor) shift; FLAVOR="${1:?Missing value for --flavor}" ;;
     --min-supported) shift; MIN_SUPPORTED="${1:?Missing value for --min-supported}" ;;
     --paused) PAUSED=true ;;
@@ -92,13 +121,25 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   exit 1
 fi
 
+if [[ -z "$RELEASE_TAG" ]]; then
+  RELEASE_TAG="v${VERSION}"
+fi
+if [[ -z "$RELEASE_TITLE" ]]; then
+  RELEASE_TITLE="LarkPredict ${RELEASE_TAG}"
+fi
+if [[ "$UPDATE_TAG" == "true" && "$IS_PRERELEASE" != "true" ]]; then
+  echo "Error: --update-tag is only permitted together with --prerelease." >&2
+  exit 1
+fi
+
 CORE_VER="${VERSION%%-*}"
 WIN_FILE_VER="${CORE_VER}.0"
 
-echo "==> Syncing unified version to ${VERSION}"
-printf '%s\n' "$VERSION" > "$ROOT_DIR/VERSION"
+if [[ "$SYNC_VERSION" == "true" ]]; then
+  echo "==> Syncing unified version to ${VERSION}"
+  printf '%s\n' "$VERSION" > "$ROOT_DIR/VERSION"
 
-/usr/bin/python3 - "$ROOT_DIR" "$VERSION" "$WIN_FILE_VER" <<'PY_SYNC'
+  "$PYTHON_BIN" - "$ROOT_DIR" "$VERSION" "$WIN_FILE_VER" <<'PY_SYNC'
 import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
@@ -118,6 +159,7 @@ mc_txt, n = re.subn(r'public const string Version = "[^"]+";', f'public const st
 assert n == 1, "Failed to sync AppMeta.Version in ModelsAndConfig.cs"
 mc.write_text(mc_txt, encoding="utf-8")
 PY_SYNC
+fi
 
 OUT_DIR="$ROOT_DIR/dist-release/v${VERSION}"
 mkdir -p "$OUT_DIR"
@@ -152,6 +194,12 @@ else
   trap - EXIT
 fi
 
+if [[ "$MAC_ONLY" == "true" ]]; then
+  echo "==> macOS-only archive ready: $MAC_ZIP_PATH"
+  ls -lh "$MAC_ZIP_PATH"
+  exit 0
+fi
+
 # 2. Build or import Windows portable .zip
 if [[ -n "$WIN_ZIP_ARG" ]]; then
   echo "==> Using provided Windows archive: $WIN_ZIP_ARG"
@@ -176,7 +224,7 @@ else
 fi
 
 # Verify Windows archive integrity (contains valid MZ PE executable)
-/usr/bin/python3 - "$WIN_ZIP_PATH" <<'PY_VERIFY_WIN'
+"$PYTHON_BIN" - "$WIN_ZIP_PATH" <<'PY_VERIFY_WIN'
 import sys, zipfile
 zp = sys.argv[1]
 with zipfile.ZipFile(zp, "r") as zf:
@@ -190,19 +238,22 @@ PY_VERIFY_WIN
 
 # 3. Generate manifest.json, SHA256SUMS.txt, and release-notes.md
 echo "==> Generating manifest.json & SHA256SUMS.txt"
-/usr/bin/python3 - \
+"$PYTHON_BIN" - \
   "$VERSION" "$MIN_SUPPORTED" "$PAUSED" "$REPO" \
   "$WIN_ZIP_PATH" "$MAC_ZIP_PATH" "$OUT_DIR" \
-  "$NOTES_FILE" "$WIN_NOTES_FILE" "$MAC_NOTES_FILE" <<'PY_MANIFEST'
+  "$NOTES_FILE" "$WIN_NOTES_FILE" "$MAC_NOTES_FILE" \
+  "$RELEASE_TAG" "$IS_PRERELEASE" "$TARGET_REF" <<'PY_MANIFEST'
 import datetime, hashlib, json, os, pathlib, sys
 
 (
     ver, min_sup, paused_str, repo,
     win_zip, mac_zip, out_dir,
-    notes_file, win_notes_file, mac_notes_file
-) = sys.argv[1:11]
+    notes_file, win_notes_file, mac_notes_file,
+    release_tag, is_prerelease_str, target_ref
+) = sys.argv[1:14]
 
 paused = (paused_str.lower() == "true")
+is_prerelease = (is_prerelease_str.lower() == "true")
 
 def sha256_file(p):
     h = hashlib.sha256()
@@ -242,7 +293,7 @@ win_size = os.path.getsize(win_zip)
 mac_size = os.path.getsize(mac_zip)
 
 published_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-tag = f"v{ver}"
+tag = release_tag or f"v{ver}"
 base_dl = f"https://github.com/{repo}/releases/download/{tag}"
 release_url = f"https://github.com/{repo}/releases/tag/{tag}"
 
@@ -281,9 +332,21 @@ out_p = pathlib.Path(out_dir)
     encoding="utf-8"
 )
 
-md_lines = [
-    f"## LarkPredict {tag}",
-    "",
+if is_prerelease:
+    commit_hint = f" (commit `{target_ref[:7]}`)" if target_ref else ""
+    md_header = [
+        f"## LarkPredict v{ver} (Pre-release)",
+        "",
+        f"> **Rolling Pre-release{commit_hint}**：此版本为预发布包，**不会**设为 `latest`，不会触发正式版用户的应用内更新（邮差小熊）。",
+        "",
+    ]
+else:
+    md_header = [
+        f"## LarkPredict {tag}",
+        "",
+    ]
+
+md_lines = md_header + [
     "### Windows 更新内容",
 ] + [f"- {n}" for n in win_notes] + [
     "",
@@ -297,6 +360,7 @@ md_lines = [
 ]
 (out_p / "release-notes.md").write_text("\n".join(md_lines), encoding="utf-8")
 print(f"Manifest written: {out_p / 'manifest.json'}")
+print(f"  Tag:     {tag} (prerelease={is_prerelease})")
 print(f"  Windows: {win_name} ({win_size} bytes, sha256={win_sha[:16]}...)")
 print(f"  macOS:   {mac_name} ({mac_size} bytes, sha256={mac_sha[:16]}...)")
 PY_MANIFEST
@@ -307,27 +371,98 @@ ls -lh "$OUT_DIR"
 
 if [[ "$DO_PUBLISH" == "true" ]]; then
   command -v gh >/dev/null 2>&1 || { echo "Error: GitHub CLI 'gh' not found. Install gh or upload $OUT_DIR manually." >&2; exit 1; }
-  echo "==> Publishing GitHub Release v${VERSION} to ${REPO}"
-  if gh release view "v${VERSION}" --repo "$REPO" >/dev/null 2>&1; then
-    echo "Release v${VERSION} already exists; uploading/replacing assets..."
-    gh release upload "v${VERSION}" \
-      "$OUT_DIR/manifest.json" \
+  if [[ "$UPDATE_TAG" == "true" && "$IS_PRERELEASE" != "true" ]]; then
+    echo "Error: --update-tag is only permitted together with --prerelease." >&2
+    exit 1
+  fi
+
+  echo "==> Publishing GitHub Release ${RELEASE_TAG} (version=${VERSION}, prerelease=${IS_PRERELEASE}) to ${REPO}"
+
+  if [[ "$UPDATE_TAG" == "true" && -n "$TARGET_REF" ]]; then
+    if gh api "repos/${REPO}/git/refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+      echo "==> Moving rolling tag ${RELEASE_TAG} -> ${TARGET_REF}"
+      gh api "repos/${REPO}/git/refs/tags/${RELEASE_TAG}" \
+        -X PATCH -f sha="$TARGET_REF" -F force=true >/dev/null
+    fi
+  fi
+
+  if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+    echo "Release ${RELEASE_TAG} already exists; uploading/replacing assets..."
+    gh release upload "$RELEASE_TAG" \
       "$WIN_ZIP_PATH" \
       "$MAC_ZIP_PATH" \
+      --repo "$REPO" --clobber
+    gh release upload "$RELEASE_TAG" \
+      "$OUT_DIR/manifest.json" \
       "$OUT_DIR/SHA256SUMS.txt" \
       --repo "$REPO" --clobber
+
+    EDIT_ARGS=(
+      "$RELEASE_TAG"
+      --repo "$REPO"
+      --title "$RELEASE_TITLE"
+      --notes-file "$OUT_DIR/release-notes.md"
+    )
+    if [[ "$IS_PRERELEASE" == "true" ]]; then
+      EDIT_ARGS+=(--prerelease --latest=false)
+    else
+      EDIT_ARGS+=(--prerelease=false --latest)
+    fi
+    gh release edit "${EDIT_ARGS[@]}"
+
+    if [[ "$PRUNE_OLD_ASSETS" == "true" ]]; then
+      echo "==> Pruning superseded assets on ${RELEASE_TAG}"
+      EXISTING_ASSETS="$(gh release view "$RELEASE_TAG" --repo "$REPO" --json assets --jq '.assets[].name')"
+      while IFS= read -r asset_name; do
+        [[ -z "$asset_name" ]] && continue
+        case "$asset_name" in
+          "$WIN_ZIP_NAME"|"$MAC_ZIP_NAME"|"manifest.json"|"SHA256SUMS.txt") ;;
+          *)
+            echo "    deleting old asset: $asset_name"
+            gh release delete-asset "$RELEASE_TAG" "$asset_name" --yes --repo "$REPO"
+            ;;
+        esac
+      done <<< "$EXISTING_ASSETS"
+    fi
   else
-    gh release create "v${VERSION}" \
-      "$OUT_DIR/manifest.json" \
-      "$WIN_ZIP_PATH" \
-      "$MAC_ZIP_PATH" \
-      "$OUT_DIR/SHA256SUMS.txt" \
-      --repo "$REPO" \
-      --title "LarkPredict v${VERSION}" \
-      --notes-file "$OUT_DIR/release-notes.md" \
-      --latest
+    CREATE_ARGS=(
+      "$RELEASE_TAG"
+      "$WIN_ZIP_PATH"
+      "$MAC_ZIP_PATH"
+      "$OUT_DIR/manifest.json"
+      "$OUT_DIR/SHA256SUMS.txt"
+      --repo "$REPO"
+      --title "$RELEASE_TITLE"
+      --notes-file "$OUT_DIR/release-notes.md"
+    )
+    if [[ -n "$TARGET_REF" ]]; then
+      CREATE_ARGS+=(--target "$TARGET_REF")
+    fi
+    if [[ "$IS_PRERELEASE" == "true" ]]; then
+      CREATE_ARGS+=(--prerelease --latest=false)
+    else
+      CREATE_ARGS+=(--latest)
+    fi
+    gh release create "${CREATE_ARGS[@]}"
   fi
-  echo "✓ Published https://github.com/${REPO}/releases/tag/v${VERSION}"
+
+  # Verify release flags match intent (prerelease must NEVER become latest)
+  IS_PRE_ACTUAL="$(gh release view "$RELEASE_TAG" --repo "$REPO" --json isPrerelease --jq '.isPrerelease')"
+  LATEST_TAG="$(gh release view --repo "$REPO" --json tagName --jq '.tagName' 2>/dev/null || true)"
+  echo "==> Verified release (${RELEASE_TAG}): isPrerelease=${IS_PRE_ACTUAL}, repoLatest=${LATEST_TAG:-<none>}"
+  if [[ "$IS_PRERELEASE" == "true" ]]; then
+    if [[ "$IS_PRE_ACTUAL" != "true" || "$LATEST_TAG" == "$RELEASE_TAG" ]]; then
+      echo "Error: Prerelease ${RELEASE_TAG} failed safety check (isPrerelease=${IS_PRE_ACTUAL}, repoLatest=${LATEST_TAG})" >&2
+      exit 1
+    fi
+  else
+    if [[ "$IS_PRE_ACTUAL" != "false" || "$LATEST_TAG" != "$RELEASE_TAG" ]]; then
+      echo "Error: Stable release ${RELEASE_TAG} failed safety check (isPrerelease=${IS_PRE_ACTUAL}, repoLatest=${LATEST_TAG})" >&2
+      exit 1
+    fi
+  fi
+
+  echo "✓ Published https://github.com/${REPO}/releases/tag/${RELEASE_TAG}"
 else
   echo ""
   echo "==> Dry-run complete. When ready to push live to users, run:"
