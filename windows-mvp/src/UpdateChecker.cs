@@ -599,6 +599,58 @@ namespace LarkPredictWin
             }
         }
 
+        public static string SwapExecutableInPlace(string stagedExe, string targetExe)
+        {
+            if (string.IsNullOrWhiteSpace(stagedExe) || !HasValidPeHeader(stagedExe))
+            {
+                throw new InvalidOperationException("新版安装包校验失败，已取消更新。");
+            }
+            if (string.IsNullOrWhiteSpace(targetExe))
+            {
+                throw new InvalidOperationException("无法定位当前程序路径。");
+            }
+
+            string bakExe = targetExe + ".bak";
+            if (File.Exists(bakExe))
+            {
+                try { File.Delete(bakExe); }
+                catch
+                {
+                    bakExe = targetExe + ".bak." + DateTime.UtcNow.Ticks;
+                }
+            }
+
+            bool movedOriginal = false;
+            try
+            {
+                if (File.Exists(targetExe))
+                {
+                    File.Move(targetExe, bakExe);
+                    movedOriginal = true;
+                }
+
+                File.Copy(stagedExe, targetExe, true);
+                if (!HasValidPeHeader(targetExe))
+                {
+                    throw new InvalidOperationException("替换后的程序文件校验失败，已自动回滚。");
+                }
+                return bakExe;
+            }
+            catch
+            {
+                if (movedOriginal && File.Exists(bakExe))
+                {
+                    try
+                    {
+                        if (File.Exists(targetExe)) File.Delete(targetExe);
+                        File.Move(bakExe, targetExe);
+                    }
+                    catch { }
+                }
+                throw;
+            }
+        }
+
         public static UpdateInstallOutcome StageAndLaunchUpdater(string zipPath, string version)
         {
             string stageDir = Path.Combine(Path.GetDirectoryName(zipPath), "extracted");
@@ -627,28 +679,55 @@ namespace LarkPredictWin
                 };
             }
 
+            // Native zero-script hot-swap: rename running .exe in place on NTFS, copy verified new .exe into place,
+            // then relaunch the exact same executable path with --wait-pid=<pid>. Never spawns powershell.exe or cmd.exe,
+            // avoiding corporate AppLocker / Software Restriction Policy blocks (Win32 error 1260).
+            try
+            {
+                SwapExecutableInPlace(stagedExe, currentExe);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("In-place binary swap failed: " + ex.Message);
+                return new UpdateInstallOutcome
+                {
+                    LaunchedHotSwap = false,
+                    NeedsManualReplace = true,
+                    FallbackFolderPath = Path.GetDirectoryName(stagedExe),
+                    FriendlyMessage = "自动替换文件时被系统拦截，已为你把新版本准备好了，点下面按钮打开文件夹手动覆盖即可。"
+                };
+            }
+
             int pid = Process.GetCurrentProcess().Id;
-            string scriptPath = Path.Combine(Path.GetDirectoryName(zipPath), "apply-update.ps1");
-            string scriptContent = BuildSwapPowerShellScript(pid, stagedExe, currentExe);
-            File.WriteAllText(scriptPath, scriptContent, new UTF8Encoding(true));
-
-            var psi = new ProcessStartInfo
+            try
             {
-                FileName = "powershell.exe",
-                Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + scriptPath + "\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = Path.GetDirectoryName(zipPath)
-            };
-            Process.Start(psi);
-            AppLog.Info("Launched detached updater script for v" + version);
-
-            return new UpdateInstallOutcome
+                var psi = new ProcessStartInfo
+                {
+                    FileName = currentExe,
+                    Arguments = "--wait-pid=" + pid,
+                    UseShellExecute = true,
+                    WorkingDirectory = installDir
+                };
+                Process.Start(psi);
+                AppLog.Info("Swapped binary in-place and launched v" + version + " (--wait-pid=" + pid + ")");
+                return new UpdateInstallOutcome
+                {
+                    LaunchedHotSwap = true,
+                    NeedsManualReplace = false,
+                    FriendlyMessage = "准备好了，正在为你更新并重新打开…"
+                };
+            }
+            catch (Exception ex)
             {
-                LaunchedHotSwap = true,
-                NeedsManualReplace = false,
-                FriendlyMessage = "准备好了，正在为你更新并重新打开…"
-            };
+                AppLog.Error("Native relaunch after swap failed: " + ex.Message);
+                return new UpdateInstallOutcome
+                {
+                    LaunchedHotSwap = false,
+                    NeedsManualReplace = true,
+                    FallbackFolderPath = installDir,
+                    FriendlyMessage = "新版本文件已经自动换好了，但系统策略限制了自动重启。请退出后重新双击 LarkPredict.exe 即可。"
+                };
+            }
         }
 
         public static void CleanupPreviousBackup()
@@ -656,10 +735,37 @@ namespace LarkPredictWin
             try
             {
                 string currentExe = Process.GetCurrentProcess().MainModule.FileName;
-                string bakPath = currentExe + ".bak";
-                if (File.Exists(bakPath))
+                string installDir = Path.GetDirectoryName(currentExe);
+                string exeName = Path.GetFileName(currentExe);
+                if (!string.IsNullOrEmpty(installDir) && Directory.Exists(installDir))
                 {
-                    try { File.Delete(bakPath); } catch { }
+                    var bakCandidates = new List<string>();
+                    string primaryBak = currentExe + ".bak";
+                    if (File.Exists(primaryBak)) bakCandidates.Add(primaryBak);
+                    try
+                    {
+                        foreach (string extra in Directory.GetFiles(installDir, exeName + ".bak.*"))
+                        {
+                            bakCandidates.Add(extra);
+                        }
+                    }
+                    catch { }
+
+                    foreach (string bakPath in bakCandidates)
+                    {
+                        for (int attempt = 0; attempt < 5; attempt++)
+                        {
+                            try
+                            {
+                                if (File.Exists(bakPath)) File.Delete(bakPath);
+                                break;
+                            }
+                            catch
+                            {
+                                Thread.Sleep(100);
+                            }
+                        }
+                    }
                 }
 
                 string updatesRoot = Path.Combine(AppPaths.DataDir, "updates");
@@ -687,41 +793,6 @@ namespace LarkPredictWin
             if (File.Exists(direct)) return direct;
             string[] found = Directory.GetFiles(stageDir, "LarkPredict.exe", SearchOption.AllDirectories);
             return found.Length > 0 ? found[0] : "";
-        }
-
-        private static string EscapePsSingleQuoted(string s)
-        {
-            return (s ?? "").Replace("'", "''");
-        }
-
-        private static string BuildSwapPowerShellScript(int pid, string stagedExe, string targetExe)
-        {
-            string bakExe = targetExe + ".bak";
-            var sb = new StringBuilder();
-            sb.AppendLine("$ErrorActionPreference = 'Stop'");
-            sb.AppendLine("$targetPid = " + pid);
-            sb.AppendLine("$staged = '" + EscapePsSingleQuoted(stagedExe) + "'");
-            sb.AppendLine("$target = '" + EscapePsSingleQuoted(targetExe) + "'");
-            sb.AppendLine("$bak = '" + EscapePsSingleQuoted(bakExe) + "'");
-            sb.AppendLine("for ($i = 0; $i -lt 80; $i++) {");
-            sb.AppendLine("    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }");
-            sb.AppendLine("    Start-Sleep -Milliseconds 250");
-            sb.AppendLine("}");
-            sb.AppendLine("Start-Sleep -Milliseconds 300");
-            sb.AppendLine("try {");
-            sb.AppendLine("    if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }");
-            sb.AppendLine("    if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $bak -Force }");
-            sb.AppendLine("    Copy-Item -LiteralPath $staged -Destination $target -Force");
-            sb.AppendLine("    Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)");
-            sb.AppendLine("} catch {");
-            sb.AppendLine("    if ((Test-Path -LiteralPath $bak) -and -not (Test-Path -LiteralPath $target)) {");
-            sb.AppendLine("        Move-Item -LiteralPath $bak -Destination $target -Force -ErrorAction SilentlyContinue");
-            sb.AppendLine("    }");
-            sb.AppendLine("    if (Test-Path -LiteralPath $target) {");
-            sb.AppendLine("        Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)");
-            sb.AppendLine("    }");
-            sb.AppendLine("}");
-            return sb.ToString();
         }
 
         private static void EnsureTls12()

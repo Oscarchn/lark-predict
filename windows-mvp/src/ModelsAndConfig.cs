@@ -13,7 +13,7 @@ namespace LarkPredictWin
 {
     public static class AppMeta
     {
-        public const string Version = "0.2.2";
+        public const string Version = "0.2.3";
 #if INTERNAL_ALPHA
         public const string BuildFlavor = "Internal";
         public const bool HasInternalPreset = true;

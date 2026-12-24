@@ -162,8 +162,23 @@ namespace LarkPredictWin
                 return RunSelfTest();
             }
 
-            bool createdNew;
-            _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out createdNew);
+            int waitPid = ParseWaitPidArg(args);
+            if (waitPid > 0)
+            {
+                WaitForPreviousProcessExit(waitPid, 10000);
+                Thread.Sleep(150);
+            }
+
+            bool createdNew = false;
+            int maxAttempts = waitPid > 0 ? 30 : 1;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out createdNew);
+                if (createdNew) break;
+                try { _singleInstanceMutex.Dispose(); } catch { }
+                _singleInstanceMutex = null;
+                if (attempt + 1 < maxAttempts) Thread.Sleep(100);
+            }
             if (!createdNew)
             {
                 // Wake the already-running instance so double-clicking LarkPredict.exe opens Settings instead of doing nothing.
@@ -197,11 +212,49 @@ namespace LarkPredictWin
                 app.Exit += (s2, e2) =>
                 {
                     coordinator.Dispose();
-                    if (_wakeEvent != null) { try { _wakeEvent.Dispose(); } catch { } }
+                    if (_wakeEvent != null) { try { _wakeEvent.Dispose(); } catch { } _wakeEvent = null; }
+                    if (_singleInstanceMutex != null)
+                    {
+                        try { _singleInstanceMutex.ReleaseMutex(); } catch { }
+                        try { _singleInstanceMutex.Dispose(); } catch { }
+                        _singleInstanceMutex = null;
+                    }
                 };
             };
 
             return app.Run();
+        }
+
+        public static int ParseWaitPidArg(string[] args)
+        {
+            if (args == null) return 0;
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i] ?? "";
+                int parsed;
+                if (string.Equals(a, "--wait-pid", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    if (int.TryParse((args[i + 1] ?? "").Trim(), out parsed) && parsed > 0) return parsed;
+                }
+                if (a.StartsWith("--wait-pid=", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (int.TryParse(a.Substring("--wait-pid=".Length).Trim('"').Trim(), out parsed) && parsed > 0) return parsed;
+                }
+            }
+            return 0;
+        }
+
+        private static void WaitForPreviousProcessExit(int pid, int timeoutMs)
+        {
+            if (pid <= 0 || pid == Process.GetCurrentProcess().Id) return;
+            try
+            {
+                using (var prev = Process.GetProcessById(pid))
+                {
+                    prev.WaitForExit(timeoutMs);
+                }
+            }
+            catch { }
         }
 
         private static void ParseDataDirArg(string[] args)
@@ -558,9 +611,44 @@ namespace LarkPredictWin
                     || !PredictionFlowGuard.IsCallerCancellation(new TaskCanceledException(), true))
                     throw new Exception("IsCallerCancellation failed to distinguish HTTP timeout from caller cancel");
 
+                // 9c. Zero-PowerShell native in-place executable swap & --wait-pid parser
+                if (ParseWaitPidArg(new[] { "--wait-pid=4242" }) != 4242
+                    || ParseWaitPidArg(new[] { "--wait-pid", "99" }) != 99
+                    || ParseWaitPidArg(new[] { "--other" }) != 0)
+                    throw new Exception("ParseWaitPidArg failed");
+
+                string swapDir = Path.Combine(AppPaths.DataDir, "_swap_probe_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(swapDir);
+                try
+                {
+                    string targetBin = Path.Combine(swapDir, "LarkPredict.exe");
+                    string stagedBin = Path.Combine(swapDir, "staged.exe");
+                    string badBin = Path.Combine(swapDir, "bad.exe");
+                    byte[] oldBytes = new byte[4096]; oldBytes[0] = (byte)'M'; oldBytes[1] = (byte)'Z'; oldBytes[2] = 1;
+                    byte[] newBytes = new byte[4096]; newBytes[0] = (byte)'M'; newBytes[1] = (byte)'Z'; newBytes[2] = 2;
+                    byte[] badBytes = new byte[4096]; badBytes[0] = (byte)'X'; badBytes[1] = (byte)'X';
+                    File.WriteAllBytes(targetBin, oldBytes);
+                    File.WriteAllBytes(stagedBin, newBytes);
+                    File.WriteAllBytes(badBin, badBytes);
+
+                    bool badRejected = false;
+                    try { UpdateChecker.SwapExecutableInPlace(badBin, targetBin); }
+                    catch { badRejected = true; }
+                    if (!badRejected || File.ReadAllBytes(targetBin)[2] != 1)
+                        throw new Exception("SwapExecutableInPlace failed to reject invalid PE");
+
+                    string bakBin = UpdateChecker.SwapExecutableInPlace(stagedBin, targetBin);
+                    if (!File.Exists(bakBin) || File.ReadAllBytes(bakBin)[2] != 1 || File.ReadAllBytes(targetBin)[2] != 2)
+                        throw new Exception("SwapExecutableInPlace failed to swap and back up target");
+                }
+                finally
+                {
+                    try { Directory.Delete(swapDir, true); } catch { }
+                }
+
                 string report = "SELF_TEST_OK version=" + AppMeta.Version
                     + " flavor=" + AppMeta.BuildFlavor.Replace(" ", "_")
-                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true postmanSprites6=true updateUi=true autoSendGuard=true flowGuard=true uia=" + liveInfo;
+                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true nativeSwap=true postmanSprites6=true updateUi=true autoSendGuard=true flowGuard=true uia=" + liveInfo;
                 File.WriteAllText(Path.Combine(AppPaths.DataDir, "self-test.txt"), report, System.Text.Encoding.UTF8);
                 AppLog.Info(report);
                 return 0;

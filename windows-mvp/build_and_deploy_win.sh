@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$ROOT_DIR/.." && pwd)"
-APP_VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION" 2>/dev/null || echo "0.2.2")"
+APP_VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION" 2>/dev/null || echo "0.2.3")"
 WIN_HOST="${LARK_PREDICT_WIN_HOST:?Set LARK_PREDICT_WIN_HOST (e.g. 192.0.2.10 or your Windows SSH host)}"
 WIN_USER="${LARK_PREDICT_WIN_USER:?Set LARK_PREDICT_WIN_USER (e.g. alice)}"
 WIN_DOMAIN_USER="${LARK_PREDICT_WIN_DOMAIN_USER:-$WIN_USER}"
