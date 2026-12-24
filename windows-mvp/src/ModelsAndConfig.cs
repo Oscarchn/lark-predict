@@ -13,7 +13,7 @@ namespace LarkPredictWin
 {
     public static class AppMeta
     {
-        public const string Version = "0.2.1";
+        public const string Version = "0.2.2";
 #if INTERNAL_ALPHA
         public const string BuildFlavor = "Internal";
         public const bool HasInternalPreset = true;
@@ -828,6 +828,7 @@ namespace LarkPredictWin
         public int InputWidth { get; set; }
         public int InputHeight { get; set; }
         public bool IsInputFocused { get; set; }
+        public bool IsThreadPaneInput { get; set; }
         public string ChatName { get; set; }
         public string DraftText { get; set; }
         public List<ParsedMessage> Messages { get; set; }

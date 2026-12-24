@@ -530,9 +530,37 @@ namespace LarkPredictWin
                 if (AutoSendGuard.Decide("我先说 好的", "好的") != AutoSendDecision.Abort) throw new Exception("AutoSendGuard draft mismatch failed");
                 if (AutoSendGuard.Decide("x", "  ") != AutoSendDecision.Abort) throw new Exception("AutoSendGuard blank pasted failed");
 
+                // 9b. Thread placeholder draft filter + manual trigger protection + defer-loading + timeout classification
+                if (!FeishuUiaReader.IsThreadReplyPlaceholder("回复话题") || !FeishuUiaReader.IsThreadReplyPlaceholder("Reply in thread"))
+                    throw new Exception("IsThreadReplyPlaceholder failed");
+                if (FeishuUiaReader.ExtractUnsentDraft("回复话题", "", "核心群") != "")
+                    throw new Exception("ExtractUnsentDraft leaked thread placeholder 回复话题");
+                if (FeishuUiaReader.ExtractUnsentDraft("Reply in thread", "", "核心群") != "")
+                    throw new Exception("ExtractUnsentDraft leaked Reply in thread");
+                if (FeishuUiaReader.ExtractUnsentDraft("发送给 核心群...", "", "核心群") != "")
+                    throw new Exception("ExtractUnsentDraft leaked truncated chat placeholder");
+                if (FeishuUiaReader.ExtractUnsentDraft("好的马上看", "回复话题", "核心群") != "好的马上看")
+                    throw new Exception("ExtractUnsentDraft dropped real draft");
+                if (PredictionFlowGuard.ShouldAutoHideForSelfLast(true, "fp1", "fp1"))
+                    throw new Exception("Manual trigger should not be auto-hidden on same fingerprint self-last");
+                if (!PredictionFlowGuard.ShouldAutoHideForSelfLast(true, "fp1", "fp2") || !PredictionFlowGuard.ShouldAutoHideForSelfLast(false, "", "fp1"))
+                    throw new Exception("Auto-hide for self-last failed when non-manual or new message");
+                if (!PredictionFlowGuard.ShouldKeepManualOverDraft(true, "fp1", "fp1", "草稿", "草稿")
+                    || PredictionFlowGuard.ShouldKeepManualOverDraft(true, "fp1", "fp1", "草稿", "草稿2"))
+                    throw new Exception("Manual trigger draft guard failed");
+                if (!PredictionFlowGuard.ShouldDeferLoadingBar(false, true, true, false, "group", false, false))
+                    throw new Exception("ShouldDeferLoadingBar must defer for unmentioned group under SuppressUnlessMentioned");
+                if (PredictionFlowGuard.ShouldDeferLoadingBar(true, true, true, false, "group", false, false)
+                    || PredictionFlowGuard.ShouldDeferLoadingBar(false, true, true, false, "p2p", false, false)
+                    || PredictionFlowGuard.ShouldDeferLoadingBar(false, true, true, true, "group", false, false))
+                    throw new Exception("ShouldDeferLoadingBar incorrectly deferred manual/p2p/mentioned trigger");
+                if (PredictionFlowGuard.IsCallerCancellation(new TaskCanceledException(), false)
+                    || !PredictionFlowGuard.IsCallerCancellation(new TaskCanceledException(), true))
+                    throw new Exception("IsCallerCancellation failed to distinguish HTTP timeout from caller cancel");
+
                 string report = "SELF_TEST_OK version=" + AppMeta.Version
                     + " flavor=" + AppMeta.BuildFlavor.Replace(" ", "_")
-                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true postmanSprites6=true updateUi=true autoSendGuard=true uia=" + liveInfo;
+                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true postmanSprites6=true updateUi=true autoSendGuard=true flowGuard=true uia=" + liveInfo;
                 File.WriteAllText(Path.Combine(AppPaths.DataDir, "self-test.txt"), report, System.Text.Encoding.UTF8);
                 AppLog.Info(report);
                 return 0;
@@ -544,6 +572,39 @@ namespace LarkPredictWin
                 AppLog.Error(err);
                 return 1;
             }
+        }
+    }
+
+    internal static class PredictionFlowGuard
+    {
+        public static bool ShouldAutoHideForSelfLast(bool manualActive, string manualFp, string snapFp)
+        {
+            if (manualActive && string.Equals(manualFp ?? "", snapFp ?? "", StringComparison.Ordinal))
+                return false;
+            return true;
+        }
+
+        public static bool ShouldKeepManualOverDraft(bool manualActive, string manualFp, string snapFp, string manualDraft, string snapDraft)
+        {
+            return manualActive
+                && string.Equals(manualFp ?? "", snapFp ?? "", StringComparison.Ordinal)
+                && string.Equals(manualDraft ?? "", snapDraft ?? "", StringComparison.Ordinal);
+        }
+
+        public static bool ShouldDeferLoadingBar(
+            bool isManual, bool larkCliEnabled, bool suppressUnlessMentioned,
+            bool snapMentioned, string cachedChatType, bool hasRecentMedia, bool isThreadPaneInput)
+        {
+            if (isManual || !larkCliEnabled || isThreadPaneInput) return false;
+            bool knownP2p = string.Equals(cachedChatType ?? "", "p2p", StringComparison.OrdinalIgnoreCase);
+            if (suppressUnlessMentioned && !snapMentioned && !knownP2p) return true;
+            if (hasRecentMedia) return true;
+            return false;
+        }
+
+        public static bool IsCallerCancellation(Exception ex, bool callerCancelled)
+        {
+            return callerCancelled && ex is OperationCanceledException;
         }
     }
 
@@ -613,6 +674,11 @@ namespace LarkPredictWin
         private CancellationTokenSource _textCts;
         private CancellationTokenSource _reactionCts;
         private CancellationTokenSource _ctxCts;
+        private bool _trackAInFlight;
+        private bool _trackBInFlight;
+        private bool _manualTriggerActive;
+        private string _manualTriggerFingerprint = "";
+        private string _manualTriggerDraft = "";
         private bool _lastFrontmost;
 
         // Tab typing continuation state (strictly paste-only, NEVER auto-sends)
@@ -963,6 +1029,7 @@ namespace LarkPredictWin
         private void HandleFeishuLeftForeground()
         {
             ClearPendingAutoSend();
+            ClearManualTriggerState();
             if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
             CancelPendingPrediction();
             CancelTypingContinuation();
@@ -1056,6 +1123,7 @@ namespace LarkPredictWin
 
         private void HandleFeishuEnterPressed()
         {
+            ClearManualTriggerState();
             if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
             string enterChat = _latestSnap != null ? (_latestSnap.ChatName ?? "") : _activeChatKey;
             _draftTracker.NoteEnterPressed(enterChat);
@@ -1200,6 +1268,7 @@ namespace LarkPredictWin
             {
                 _lastChatName = snap.ChatName;
                 ClearPendingAutoSend();
+                ClearManualTriggerState();
                 if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
                 _dismissedFingerprints.Clear();
                 _lastTriggeredFingerprint = "";
@@ -1253,9 +1322,19 @@ namespace LarkPredictWin
                 return;
             }
 
+            if (_manualTriggerActive && !string.Equals(snap.ContentFingerprint ?? "", _manualTriggerFingerprint, StringComparison.Ordinal))
+            {
+                ClearManualTriggerState();
+            }
+
             // Active draft handling & Tab typing continuation (handles UIA latency & CJK IME commits reliably)
             if (!string.IsNullOrWhiteSpace(snapDraft) && !_lastIsMock)
             {
+                if (PredictionFlowGuard.ShouldKeepManualOverDraft(_manualTriggerActive, _manualTriggerFingerprint, snap.ContentFingerprint, _manualTriggerDraft, snapDraft))
+                {
+                    return;
+                }
+                ClearManualTriggerState();
                 if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
                 if (!_hook.IsContinuationVisible && (_overlay.IsBarVisible || HasPendingPredictionTasks()))
                 {
@@ -1311,6 +1390,10 @@ namespace LarkPredictWin
 
             if (snap.IsLastMessageFromSelf)
             {
+                if (!PredictionFlowGuard.ShouldAutoHideForSelfLast(_manualTriggerActive, _manualTriggerFingerprint, snap.ContentFingerprint))
+                {
+                    return;
+                }
                 if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
                 _quietTracker.Reset(snap.ChatName);
                 if (_overlay.IsBarVisible || HasPendingPredictionTasks())
@@ -1328,9 +1411,10 @@ namespace LarkPredictWin
             if (_dismissedFingerprints.Contains(snap.ContentFingerprint)) return;
             if (string.Equals(_lastTriggeredFingerprint, snap.ContentFingerprint, StringComparison.Ordinal)) return;
 
+            string cachedDebounceChatType = _cfg.LarkCliEnabled ? _larkCli.TryGetCachedChatType(snap.ChatName) : "";
             string debounceChatType = (_activeLarkCtx != null && string.Equals(_activeLarkCtx.ChatName ?? "", snap.ChatName ?? "", StringComparison.Ordinal))
                 ? _activeLarkCtx.ChatType
-                : _activeChatType;
+                : (!string.IsNullOrEmpty(cachedDebounceChatType) ? cachedDebounceChatType : _activeChatType);
             int debounceMs = BurstDebouncePolicy.DelayMilliseconds(
                 chatSwitched,
                 debounceChatType,
@@ -1393,13 +1477,18 @@ namespace LarkPredictWin
             bool snapMentioned = DetectMentionedInSnap(snap, _cfg);
 
             // Unified gating (applied identically to both cache hits & live requests; manual trigger bypasses)
+            string cachedChatType = _cfg.LarkCliEnabled ? _larkCli.TryGetCachedChatType(chatKey) : "";
             if (isManual)
             {
+                _manualTriggerActive = true;
+                _manualTriggerFingerprint = incomingFp;
+                _manualTriggerDraft = (snap.DraftText ?? "").TrimEnd('\r', '\n');
                 _quietTracker.Reset(chatKey);
                 _dismissedFingerprints.Remove(incomingFp);
             }
             else if (!_cfg.MockMode)
             {
+                ClearManualTriggerState();
                 var gateReject = _impressionGate.Rejection(impressionKey, false);
                 if (gateReject.HasValue)
                 {
@@ -1440,7 +1529,7 @@ namespace LarkPredictWin
             _activeImpressionKey = impressionKey;
             _activeConversationKey = convKey;
             _activeChatKey = chatKey;
-            _activeChatType = "group";
+            _activeChatType = !string.IsNullOrEmpty(cachedChatType) ? cachedChatType : "group";
             _activeEffPolicy = effPolicy;
 
             if (_cfg.MockMode)
@@ -1540,8 +1629,17 @@ namespace LarkPredictWin
             };
             _currentSuggestions = new List<ReplySuggestion>();
             _lastIsMock = false;
+            _trackAInFlight = true;
+            _trackBInFlight = wantReactions;
 
-            RenderDualTrackOverlay(snap);
+            bool deferLoadingUntilContext = PredictionFlowGuard.ShouldDeferLoadingBar(
+                isManual, _cfg.LarkCliEnabled, effPolicy.SuppressUnlessMentioned,
+                snapMentioned, cachedChatType, snap.HasRecentMedia, snap.IsThreadPaneInput);
+            bool overlayLoadingPresented = !deferLoadingUntilContext;
+            if (overlayLoadingPresented)
+            {
+                RenderDualTrackOverlay(snap);
+            }
 
             bool wantVisual = (_cfg.AlwaysAttachScreenshot || (_cfg.VisualFallbackEnabled && snap.HasRecentMedia))
                 && ProviderCatalog.ModelLikelySupportsVision(_cfg.ProviderId, _cfg.Model);
@@ -1578,9 +1676,10 @@ namespace LarkPredictWin
                     var ctxSw = Stopwatch.StartNew();
                     try
                     {
+                        if (ctxCt.IsCancellationRequested) return null;
                         using (var linked = CancellationTokenSource.CreateLinkedTokenSource(ctxCt))
                         {
-                            linked.CancelAfter(4500);
+                            linked.CancelAfter(6500);
                             var resCtx = await _larkCli.ResolveContextForSnapshotAsync(snap, _cfg, effPolicy.MaxContextMessages, linked.Token);
                             ctxSw.Stop();
                             Interlocked.Exchange(ref recordedContextMs, ctxSw.ElapsedMilliseconds);
@@ -1591,13 +1690,18 @@ namespace LarkPredictWin
                     {
                         ctxSw.Stop();
                         Interlocked.Exchange(ref recordedContextMs, ctxSw.ElapsedMilliseconds);
-                        AppLog.Info("LarkCli context enrich skipped (falling back to UIA8): " + ex.Message);
+                        if (ctxCt.IsCancellationRequested && ex is OperationCanceledException)
+                        {
+                            return null;
+                        }
+                        string reason = (ex is OperationCanceledException) ? "lark-cli 超过 6.5s 超时" : ex.Message;
+                        AppLog.Info("LarkCli context enrich skipped (falling back to UIA8): " + reason);
                         return null;
                     }
                 })
                 : Task.FromResult<LarkCliResolvedContext>(null);
 
-            // Track A: Text Reply Generation (independent; waits at most 2.2s for optional lark-cli enrichment then falls back to UIA8)
+            // Track A: Text Reply Generation (independent; waits at most 2.6s for optional lark-cli enrichment then falls back to UIA8)
             Task.Run(async () =>
             {
                 try
@@ -1607,7 +1711,7 @@ namespace LarkPredictWin
                     if (_cfg.LarkCliEnabled)
                     {
                         var ctxWaitSw = Stopwatch.StartNew();
-                        var waitDone = await Task.WhenAny(ctxTask, Task.Delay(2200, textCt));
+                        var waitDone = await Task.WhenAny(ctxTask, Task.Delay(2600, textCt));
                         ctxWaitSw.Stop();
                         trackACtxWaitMs = ctxWaitSw.ElapsedMilliseconds;
                         if (waitDone == ctxTask) lctx = await ctxTask;
@@ -1618,8 +1722,9 @@ namespace LarkPredictWin
                     // If lark-cli gave ground-truth that latest message is self or group mention-gated, honor it cleanly
                     if (lctx != null && !isManual)
                     {
-                        if (lctx.IsLastMessageFromSelf)
+                        if (lctx.IsLastMessageFromSelf && !snap.IsThreadPaneInput)
                         {
+                            AppLog.Info("TrackA skipped: lctx.IsLastMessageFromSelf");
                             PostUi(() =>
                             {
                                 if (gen != _generation) return;
@@ -1633,6 +1738,7 @@ namespace LarkPredictWin
                         }
                         if (effPolicy.SuppressUnlessMentioned && ChatQuietTracker.IsGroupChatType(lctx.ChatType) && !lctx.IsOwnerMentioned)
                         {
+                            AppLog.Info("TrackA skipped: groupMentionGate chatType=" + lctx.ChatType);
                             PostUi(() =>
                             {
                                 if (gen != _generation) return;
@@ -1644,6 +1750,35 @@ namespace LarkPredictWin
                             });
                             return;
                         }
+                    }
+                    else if (lctx == null && !isManual && effPolicy.SuppressUnlessMentioned && !snapMentioned
+                        && (string.Equals(cachedChatType, "group", StringComparison.OrdinalIgnoreCase)
+                            || LarkCliClient.LooksLikeMultiPersonGroupName(chatKey)))
+                    {
+                        AppLog.Info("TrackA skipped: groupMentionGate (cached group fallback)");
+                        PostUi(() =>
+                        {
+                            if (gen != _generation) return;
+                            _telemetry.RecordGate(effPolicy.PolicyVersion, GateReason.GroupMentionGate);
+                            CancelPendingPrediction();
+                            _overlay.HideBar();
+                            _hook.IsOverlayVisible = false;
+                            _hook.SuggestionCount = 0;
+                        });
+                        return;
+                    }
+
+                    if (deferLoadingUntilContext)
+                    {
+                        PostUi(() =>
+                        {
+                            if (gen != _generation || !_lastFrontmost) return;
+                            overlayLoadingPresented = true;
+                            if (_dualTrack.IsTextLoading || _dualTrack.HasReactions)
+                            {
+                                RenderDualTrackOverlay(_latestSnap ?? snap);
+                            }
+                        });
                     }
 
                     byte[] jpeg = null;
@@ -1667,12 +1802,24 @@ namespace LarkPredictWin
                     PostUi(() =>
                     {
                         if (gen != _generation || !_lastFrontmost) return;
+                        _trackAInFlight = false;
                         if (lctx != null) _activeLarkCtx = lctx;
 
                         if (res.Suggestions == null || res.Suggestions.Count == 0)
                         {
+                            AppLog.Info("TrackA(Text) returned 0 suggestions model=" + _cfg.Model);
                             _dualTrack.TextStatus = TextTrackStatus.Failed;
-                            RenderDualTrackOverlay(_latestSnap ?? snap);
+                            var emptySnap = _latestSnap ?? snap;
+                            if (!_dualTrack.ShouldBeVisible && isManual)
+                            {
+                                _overlay.ShowNotice("模型未返回有效回复建议，请稍后重试", false, emptySnap, ShouldUseDarkOverlay(emptySnap));
+                                _hook.IsOverlayVisible = true;
+                                _hook.SuggestionCount = 0;
+                            }
+                            else
+                            {
+                                RenderDualTrackOverlay(emptySnap);
+                            }
                             return;
                         }
 
@@ -1682,6 +1829,7 @@ namespace LarkPredictWin
                         _dualTrack.TextStatus = TextTrackStatus.Ready;
                         _currentSuggestions = res.Suggestions;
                         _lastUsedVisual = res.UsedVisual;
+                        overlayLoadingPresented = true;
 
                         var curSnap = _latestSnap ?? snap;
                         RenderDualTrackOverlay(curSnap);
@@ -1698,23 +1846,27 @@ namespace LarkPredictWin
                             _cfg.Model, effPolicy.PolicyVersion, endToEndLatencyMs, trackACtxWaitMs, visElapsed, res.ElapsedMs, rxMsNow, res.UsedVisual, res.Suggestions.Count, lctx != null));
                     });
                 }
-                catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
-                    AppLog.Error("TrackA(Text) failed: " + ex.Message);
+                    if (PredictionFlowGuard.IsCallerCancellation(ex, textCt.IsCancellationRequested)) return;
+                    string errMsg = (ex is OperationCanceledException) ? "模型响应超时（22秒）" : ex.Message;
+                    AppLog.Error("TrackA(Text) failed: " + errMsg);
                     PostUi(() =>
                     {
                         if (gen != _generation) return;
+                        _trackAInFlight = false;
                         _dualTrack.TextStatus = TextTrackStatus.Failed;
                         var errSnap = _latestSnap ?? snap;
-                        if (_dualTrack.ShouldBeVisible)
+                        if (_dualTrack.ShouldBeVisible && (overlayLoadingPresented || _dualTrack.HasReactions))
                         {
                             // Keep reaction droplets (or loading) alive even if text failed!
                             RenderDualTrackOverlay(errSnap);
                         }
                         else if (isManual)
                         {
-                            _overlay.ShowNotice("预测失败：" + (ex.Message.Length > 42 ? ex.Message.Substring(0, 42) + "…" : ex.Message), true, errSnap, ShouldUseDarkOverlay(errSnap));
+                            _overlay.ShowNotice("预测失败：" + (errMsg.Length > 42 ? errMsg.Substring(0, 42) + "…" : errMsg), true, errSnap, ShouldUseDarkOverlay(errSnap));
+                            _hook.IsOverlayVisible = true;
+                            _hook.SuggestionCount = 0;
                         }
                         else
                         {
@@ -1736,14 +1888,20 @@ namespace LarkPredictWin
                         var lctx = await ctxTask;
                         if (rxCt.IsCancellationRequested) return;
 
-                        if (lctx == null || lctx.IsLastMessageFromSelf || string.IsNullOrEmpty(lctx.LastMessageId)
+                        if (lctx == null || (lctx.IsLastMessageFromSelf && !snap.IsThreadPaneInput)
+                            || (!isManual && effPolicy.SuppressUnlessMentioned && ChatQuietTracker.IsGroupChatType(lctx.ChatType) && !lctx.IsOwnerMentioned)
+                            || string.IsNullOrEmpty(lctx.LastMessageId)
                             || !lctx.LastMessageId.StartsWith("om_", StringComparison.Ordinal))
                         {
                             PostUi(() =>
                             {
                                 if (gen != _generation) return;
+                                _trackBInFlight = false;
                                 _dualTrack.ReactionStatus = ReactionTrackStatus.Failed;
-                                RenderDualTrackOverlay(_latestSnap ?? snap);
+                                if (overlayLoadingPresented || _dualTrack.HasText)
+                                {
+                                    RenderDualTrackOverlay(_latestSnap ?? snap);
+                                }
                             });
                             return;
                         }
@@ -1754,17 +1912,22 @@ namespace LarkPredictWin
                         PostUi(() =>
                         {
                             if (gen != _generation || !_lastFrontmost) return;
+                            _trackBInFlight = false;
                             _activeLarkCtx = lctx;
                             if (rxRes.Reactions == null || rxRes.Reactions.Count == 0)
                             {
                                 _dualTrack.ReactionStatus = ReactionTrackStatus.Failed;
-                                RenderDualTrackOverlay(_latestSnap ?? snap);
+                                if (overlayLoadingPresented || _dualTrack.HasText)
+                                {
+                                    RenderDualTrackOverlay(_latestSnap ?? snap);
+                                }
                                 return;
                             }
 
                             _cache.UpdateReactions(cacheKey, rxRes.Reactions);
                             _dualTrack.Reactions = rxRes.Reactions;
                             _dualTrack.ReactionStatus = ReactionTrackStatus.Ready;
+                            overlayLoadingPresented = true;
 
                             var curSnap = _latestSnap ?? snap;
                             RenderDualTrackOverlay(curSnap);
@@ -1785,15 +1948,20 @@ namespace LarkPredictWin
                                 rxRes.ModelUsed, rxRes.ElapsedMs, rxRes.Reactions.Count, string.Join(",", rxCodes)));
                         });
                     }
-                    catch (OperationCanceledException) { }
                     catch (Exception ex)
                     {
-                        AppLog.Info("TrackB(Reaction) failed (text unaffected): " + ex.Message);
+                        if (PredictionFlowGuard.IsCallerCancellation(ex, rxCt.IsCancellationRequested)) return;
+                        string errMsg = (ex is OperationCanceledException) ? "表情模型响应超时（12秒）" : ex.Message;
+                        AppLog.Info("TrackB(Reaction) failed (text unaffected): " + errMsg);
                         PostUi(() =>
                         {
                             if (gen != _generation) return;
+                            _trackBInFlight = false;
                             _dualTrack.ReactionStatus = ReactionTrackStatus.Failed;
-                            RenderDualTrackOverlay(_latestSnap ?? snap);
+                            if (overlayLoadingPresented || _dualTrack.HasText)
+                            {
+                                RenderDualTrackOverlay(_latestSnap ?? snap);
+                            }
                         });
                     }
                 });
@@ -1889,6 +2057,7 @@ namespace LarkPredictWin
 
             string msgId = _activeLarkCtx.LastMessageId;
             string evId = _pendingEventId;
+            ClearManualTriggerState();
             _impressionGate.Dismiss(_activeImpressionKey);
             _quietTracker.Reset(_activeChatKey);
             if (snap != null) _dismissedFingerprints.Add(snap.ContentFingerprint);
@@ -2007,6 +2176,7 @@ namespace LarkPredictWin
             if (!_lastFrontmost || !_cfg.Enabled || _cfg.MockMode) return;
 
             // User is actively typing -> cancel current continuation and restart pause timer
+            ClearManualTriggerState();
             _lastTypingKeyUtc = DateTime.UtcNow;
             CancelTypingContinuation();
             if (_hook.IsContinuationVisible)
@@ -2111,10 +2281,11 @@ namespace LarkPredictWin
                         AppLog.Info(string.Format("Continuation OK model={0} ms={1} len={2}", res.ModelUsed, res.ElapsedMs, res.Continuation.Length));
                     });
                 }
-                catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
-                    AppLog.Info("Continuation skipped: " + ex.Message);
+                    if (PredictionFlowGuard.IsCallerCancellation(ex, ct.IsCancellationRequested)) return;
+                    string errMsg = (ex is OperationCanceledException) ? "续写请求超时（8秒）" : ex.Message;
+                    AppLog.Info("Continuation skipped: " + errMsg);
                 }
             });
         }
@@ -2145,11 +2316,19 @@ namespace LarkPredictWin
             if (_typingPauseTimer != null) _typingPauseTimer.Stop();
             if (_continuationCts != null)
             {
-                try { _continuationCts.Cancel(); _continuationCts.Dispose(); } catch { }
+                var cts = _continuationCts;
                 _continuationCts = null;
+                try { cts.Cancel(); } catch { }
             }
             _activeContinuationSuffix = "";
             _hook.IsContinuationVisible = false;
+        }
+
+        private void ClearManualTriggerState()
+        {
+            _manualTriggerActive = false;
+            _manualTriggerFingerprint = "";
+            _manualTriggerDraft = "";
         }
 
         private void AdoptSuggestion(int idx, bool shiftHeld)
@@ -2176,6 +2355,7 @@ namespace LarkPredictWin
             }
 
             if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
+            ClearManualTriggerState();
             CancelPendingPrediction();
             CancelTypingContinuation();
             if (snap != null) _dismissedFingerprints.Add(snap.ContentFingerprint);
@@ -2260,6 +2440,7 @@ namespace LarkPredictWin
         private void DismissCurrent()
         {
             ClearPendingAutoSend();
+            ClearManualTriggerState();
             if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
             _isShowingReactionFeedback = false;
             if (_reactionFeedbackTimer != null) _reactionFeedbackTimer.Stop();
@@ -2286,26 +2467,31 @@ namespace LarkPredictWin
 
         private bool HasPendingPredictionTasks()
         {
-            return _textCts != null || _reactionCts != null || _ctxCts != null;
+            return _trackAInFlight || _trackBInFlight;
         }
 
         private void CancelPendingPrediction()
         {
             _generation++;
+            _trackAInFlight = false;
+            _trackBInFlight = false;
             if (_textCts != null)
             {
-                try { _textCts.Cancel(); _textCts.Dispose(); } catch { }
+                var cts = _textCts;
                 _textCts = null;
+                try { cts.Cancel(); } catch { }
             }
             if (_reactionCts != null)
             {
-                try { _reactionCts.Cancel(); _reactionCts.Dispose(); } catch { }
+                var cts = _reactionCts;
                 _reactionCts = null;
+                try { cts.Cancel(); } catch { }
             }
             if (_ctxCts != null)
             {
-                try { _ctxCts.Cancel(); _ctxCts.Dispose(); } catch { }
+                var cts = _ctxCts;
                 _ctxCts = null;
+                try { cts.Cancel(); } catch { }
             }
         }
 

@@ -158,6 +158,10 @@ namespace LarkPredictWin
             else if (snap != null && snap.Messages != null && snap.Messages.Count > 0)
                 latestIncoming = snap.Messages[snap.Messages.Count - 1].Text ?? "";
             var list = ParseSuggestionsJson(raw, policy != null ? policy.MaxReplyChars : 25, latestIncoming);
+            if (list.Count == 0)
+            {
+                AppLog.Info("PredictRepliesAsync parsed 0 suggestions model=" + cfg.Model + " rawLen=" + (raw != null ? raw.Length : 0));
+            }
             return new PredictionResult
             {
                 Suggestions = list,
@@ -524,8 +528,15 @@ namespace LarkPredictWin
                     var choices = root != null && root.ContainsKey("choices") ? root["choices"] as object[] : null;
                     if (choices == null || choices.Length == 0) throw new InvalidOperationException("模型返回空 choices");
                     var first = choices[0] as Dictionary<string, object>;
+                    string finishReason = (first != null && first.ContainsKey("finish_reason") ? first["finish_reason"] as string : "") ?? "";
                     var msg = first != null && first.ContainsKey("message") ? first["message"] as Dictionary<string, object> : null;
-                    return (msg != null && msg.ContainsKey("content") ? msg["content"] as string : "") ?? "";
+                    string contentText = (msg != null && msg.ContainsKey("content") ? msg["content"] as string : "") ?? "";
+                    if (string.IsNullOrWhiteSpace(contentText) && string.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AppLog.Error("OpenAI response hit finish_reason=length with empty content model=" + model);
+                        throw new InvalidOperationException("模型思考触发长度截断，未能输出完整 JSON");
+                    }
+                    return contentText;
                 }
             }
         }

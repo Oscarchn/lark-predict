@@ -155,6 +155,15 @@ namespace LarkPredictWin
             "发送给 ", "发消息给 ", "Message ", "Reply to "
         };
 
+        private static readonly HashSet<string> ThreadReplyPlaceholders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "reply", "reply...", "reply…", "reply in thread", "reply to thread",
+            "reply to this thread", "add a reply", "write a reply",
+            "回复", "回复...", "回复…", "回复话题", "回复话题...", "回复话题…",
+            "回复该话题", "在话题中回复", "回复主题", "回复消息", "发表回复",
+            "type a message", "输入消息"
+        };
+
         public void EnsureInitialized()
         {
             if (_uia != null) return;
@@ -389,6 +398,7 @@ namespace LarkPredictWin
 
                 string rawInputVal = (inputNode != null ? inputNode.Value : "") ?? "";
                 string placeholderStr = placeholderNode != null ? placeholderNode.Name : "";
+                bool isThreadPaneInput = IsThreadReplyPlaceholder(rawInputVal) || IsThreadReplyPlaceholder(placeholderStr);
                 string placeholderChatName = ExtractChatNameFromPlaceholder(rawInputVal);
                 if (string.IsNullOrEmpty(placeholderChatName))
                 {
@@ -407,16 +417,21 @@ namespace LarkPredictWin
                         .Where(x => x.ControlType == UIA_TextControlTypeId
                             && !string.IsNullOrEmpty(x.Name)
                             && x.Left >= inputLeft - padX && x.Right <= inputLeft + inputWidth + padX
-                            && x.Top >= inputTop - padY && x.Bottom <= inputTop + inputHeight + padY
-                            && !IsPlaceholderText(x.Name)
-                            && !IsIgnoredChromeText(x.Name))
+                            && x.Top >= inputTop - padY && x.Bottom <= inputTop + inputHeight + padY)
                         .OrderBy(x => Math.Round(x.Top / (6 * scale)))
                         .ThenBy(x => x.Left)
                         .Select(x => x.Name)
                         .ToList();
-                    if (inputChildTexts.Count > 0)
+                    if (!isThreadPaneInput && inputChildTexts.Any(t => IsThreadReplyPlaceholder(t)))
                     {
-                        string joined = string.Join("", inputChildTexts).Trim();
+                        isThreadPaneInput = true;
+                    }
+                    var nonChromeTexts = inputChildTexts
+                        .Where(t => !IsPlaceholderText(t) && !IsIgnoredChromeText(t))
+                        .ToList();
+                    if (nonChromeTexts.Count > 0)
+                    {
+                        string joined = string.Join("", nonChromeTexts).Trim();
                         draftText = ExtractUnsentDraft(joined, placeholderStr, chatName);
                     }
                 }
@@ -510,6 +525,7 @@ namespace LarkPredictWin
                     InputWidth = inputWidth,
                     InputHeight = inputHeight,
                     IsInputFocused = isInputFocused,
+                    IsThreadPaneInput = isThreadPaneInput,
                     ChatName = chatName,
                     DraftText = draftText,
                     Messages = messages,
@@ -771,9 +787,25 @@ namespace LarkPredictWin
             return sb.ToString().Trim();
         }
 
+        public static bool IsThreadReplyPlaceholder(string raw)
+        {
+            string s = CleanInvisible(raw);
+            if (s.Length == 0) return false;
+            if (ThreadReplyPlaceholders.Contains(s)) return true;
+            string lower = s.ToLowerInvariant();
+            if (lower.StartsWith("reply in ", StringComparison.Ordinal)
+                || lower.StartsWith("reply to thread", StringComparison.Ordinal)
+                || lower.StartsWith("回复话题", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            return false;
+        }
+
         private static bool IsPlaceholderText(string s)
         {
             if (string.IsNullOrEmpty(s)) return false;
+            if (IsThreadReplyPlaceholder(s)) return true;
             foreach (var p in PlaceholderPrefixes)
             {
                 if (s.StartsWith(p, StringComparison.OrdinalIgnoreCase)) return true;
@@ -784,12 +816,13 @@ namespace LarkPredictWin
         public static string ExtractChatNameFromPlaceholder(string raw)
         {
             string s = CleanInvisible(raw);
+            if (IsThreadReplyPlaceholder(s)) return "";
             foreach (var p in PlaceholderPrefixes)
             {
                 if (s.StartsWith(p, StringComparison.OrdinalIgnoreCase))
                 {
                     string rest = s.Substring(p.Length).Trim();
-                    if (rest.Length > 0) return rest;
+                    if (rest.Length > 0 && !IsThreadReplyPlaceholder(rest)) return rest;
                 }
             }
             return "";
@@ -799,15 +832,23 @@ namespace LarkPredictWin
         {
             string v = CleanInvisible(rawValue);
             if (v.Length == 0) return "";
+            if (IsThreadReplyPlaceholder(v)) return "";
             string ph = CleanInvisible(placeholder);
             if (ph.Length > 0 && string.Equals(v, ph, StringComparison.Ordinal)) return "";
             if (IsPlaceholderText(v))
             {
                 string extracted = ExtractChatNameFromPlaceholder(v);
-                if (!string.IsNullOrEmpty(chatName) && string.Equals(extracted, chatName, StringComparison.OrdinalIgnoreCase))
+                if (string.IsNullOrEmpty(extracted) || string.IsNullOrEmpty(chatName))
                     return "";
-                if (string.IsNullOrEmpty(chatName))
+                string cleanChat = CleanInvisible(chatName);
+                string cleanExt = extracted.TrimEnd('.', '…').Trim();
+                string cleanChatTrim = cleanChat.TrimEnd('.', '…').Trim();
+                if (string.Equals(extracted, cleanChat, StringComparison.OrdinalIgnoreCase)
+                    || (cleanExt.Length >= 2 && cleanChatTrim.StartsWith(cleanExt, StringComparison.OrdinalIgnoreCase))
+                    || (cleanChatTrim.Length >= 2 && cleanExt.StartsWith(cleanChatTrim, StringComparison.OrdinalIgnoreCase)))
+                {
                     return "";
+                }
             }
             return v;
         }

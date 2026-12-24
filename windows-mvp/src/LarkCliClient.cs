@@ -459,6 +459,13 @@ namespace LarkPredictWin
         // 2. Context Resolution, Chat Search & Reaction Operations
         // =========================================================================
 
+        public string TryGetCachedChatType(string chatName)
+        {
+            if (string.IsNullOrWhiteSpace(chatName)) return "";
+            var cached = GetCachedChat(chatName.Trim());
+            return cached != null ? (cached.ChatType ?? "") : "";
+        }
+
         public async Task<LarkCliResolvedContext> ResolveContextForSnapshotAsync(
             FeishuChatSnapshot snap, AppConfig cfg, int messageLimit, CancellationToken ct)
         {
@@ -585,23 +592,39 @@ namespace LarkPredictWin
 
         private async Task<ChatIdCacheEntry> ResolveChatIdAsync(string bin, string chatName, CancellationToken ct)
         {
-            // Parallel group search + P2P active_time list (never default creation-order!)
-            var grpTask = SearchGroupChatAsync(bin, chatName, ct);
-            var p2pTask = LooksLikeMultiPersonGroupName(chatName)
-                ? Task.FromResult<ChatIdCacheEntry>(null)
-                : SearchP2PChatAsync(bin, chatName, ct);
+            // Parallel group search + P2P active_time list: return immediately as soon as either finds a match
+            // and cancel the loser instead of blocking on 2 full P2P pages after a fast group hit.
+            if (LooksLikeMultiPersonGroupName(chatName))
+            {
+                return await SearchGroupChatAsync(bin, chatName, ct);
+            }
 
-            await Task.WhenAll(grpTask, p2pTask);
+            using (var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                var grpTask = SearchGroupChatAsync(bin, chatName, raceCts.Token);
+                var p2pTask = SearchP2PChatAsync(bin, chatName, raceCts.Token);
 
-            if (grpTask.Result != null) return grpTask.Result;
-            if (p2pTask.Result != null) return p2pTask.Result;
+                var firstDone = await Task.WhenAny(grpTask, p2pTask);
+                ChatIdCacheEntry firstResult = null;
+                try { firstResult = await firstDone; } catch { }
+                if (firstResult != null)
+                {
+                    try { raceCts.Cancel(); } catch { }
+                    return firstResult;
+                }
+
+                var secondTask = (firstDone == grpTask) ? p2pTask : grpTask;
+                ChatIdCacheEntry secondResult = null;
+                try { secondResult = await secondTask; } catch { }
+                if (secondResult != null)
+                {
+                    return secondResult;
+                }
+            }
 
             // Fallback: contact +search-user --has-chatted for single person DMs outside recent pages
-            if (!LooksLikeMultiPersonGroupName(chatName))
-            {
-                return await SearchP2PByContactAsync(bin, chatName, ct);
-            }
-            return null;
+            ct.ThrowIfCancellationRequested();
+            return await SearchP2PByContactAsync(bin, chatName, ct);
         }
 
         private async Task<ChatIdCacheEntry> SearchGroupChatAsync(string bin, string query, CancellationToken ct)
