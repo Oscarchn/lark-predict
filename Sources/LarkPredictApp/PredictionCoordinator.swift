@@ -99,6 +99,9 @@ final class PredictionCoordinator {
     private var currentContinuation: String?
     /// The draft and conversation `currentContinuation` continues.
     private var continuationOrigin: (epoch: UInt64, draft: String) = (0, "")
+    /// The keyword draft being turned into a sentence. `sentence` is nil while the model works and for notes.
+    private var draftRewrite: (epoch: UInt64, draft: String, sentence: String?)?
+    private var draftRewriteTask: Task<Void, Never>?
     private var activeShownEventId: String?
     private struct ShownPills {
         let displayState: OverlayDisplayState
@@ -602,6 +605,10 @@ final class PredictionCoordinator {
             }
             return
         }
+        if !snap.draftText.isEmpty {
+            rewriteDraft(snap)
+            return
+        }
         let epoch = conversation.epoch
         Task { [weak self] in
             guard let self else { return }
@@ -683,6 +690,7 @@ final class PredictionCoordinator {
         case .loadingWithReactions: return "loadingWithReactions"
         case .suggestions: return "suggestions"
         case .continuation: return "continuation"
+        case .draftRewrite: return "draftRewrite"
         case .reactionFeedback: return "reactionFeedback"
         }
     }
@@ -734,6 +742,10 @@ final class PredictionCoordinator {
             self?.acceptContinuation(suffix)
         }
 
+        overlay.onAcceptDraftRewrite = { [weak self] in
+            self?.acceptDraftRewrite()
+        }
+
         overlay.onRefreshRequested = { [weak self] in
             self?.manualTrigger(forceRefresh: true)
         }
@@ -752,8 +764,12 @@ final class PredictionCoordinator {
         }
 
         hotkeys.onAcceptContinuation = { [weak self] in
-            guard let self, let suffix = self.currentContinuation else { return }
-            self.acceptContinuation(suffix)
+            guard let self else { return }
+            if self.draftRewrite != nil {
+                self.acceptDraftRewrite()
+            } else if let suffix = self.currentContinuation {
+                self.acceptContinuation(suffix)
+            }
         }
 
         hotkeys.onManualTrigger = { [weak self] in
@@ -838,7 +854,10 @@ final class PredictionCoordinator {
                 currentContinuation = nil
                 continuationEngine.cancel()
             }
-            if currentContinuation == nil && overlay.isVisible {
+            if let rewrite = draftRewrite, (rewrite.epoch, rewrite.draft) != (epoch, snapshot.draftText) {
+                clearDraftRewrite()
+            }
+            if currentContinuation == nil && draftRewrite == nil && overlay.isVisible {
                 overlay.hide()
                 syncHotkeyState()
             }
@@ -846,18 +865,11 @@ final class PredictionCoordinator {
             Task { [weak self] in
                 guard let self else { return }
                 let isCurrent = { self.conversation.epoch == epoch && self.currentSnapshot?.draftText == snapshot.draftText }
-                let pre = self.isSnapshotPreAllowed(snapshot)
-                let allowed: Bool
-                if pre.allowed {
-                    allowed = true
-                } else if snapshot.isThread, let resolved = self.visibleChatContext, resolved.isThread {
-                    allowed = self.isResolvedContextAllowed(resolved)
-                } else {
-                    allowed = await self.isAllowed(chatName: snapshot.parentChatName.isEmpty ? snapshot.chatName : snapshot.parentChatName)
-                }
+                let allowed = await self.isDraftChatAllowed(snapshot)
                 guard isCurrent() else { return }
                 self.currentChatAllowedState = allowed
                 guard allowed else {
+                    self.clearDraftRewrite()
                     self.continuationEngine.cancel()
                     self.overlay.hide()
                     self.syncHotkeyState()
@@ -865,7 +877,7 @@ final class PredictionCoordinator {
                 }
                 let owner = await self.contextProvider.currentOwnerProfile()
                 self.cachedOwnerProfile = owner
-                guard isCurrent() else { return }
+                guard isCurrent(), self.draftRewrite == nil else { return }
                 let resolved = self.visibleChatContext
                 let recentMsgs = resolved?.messages ?? Self.messagesOnScreen(snapshot)
                 let contPolicy = self.activePolicy.effectivePolicy(
@@ -887,6 +899,7 @@ final class PredictionCoordinator {
                     ) { [weak self] expectedDraft, suffix in
                         guard let self,
                               self.axMonitor.isLarkFrontmost,
+                              self.draftRewrite == nil,
                               let current = self.currentSnapshot,
                               self.conversation.confirms(epoch, snapshot: current),
                               current.draftText == expectedDraft else {
@@ -907,8 +920,9 @@ final class PredictionCoordinator {
         }
 
         // Draft cleared -> clear continuation state
-        if currentContinuation != nil {
+        if currentContinuation != nil || draftRewrite != nil {
             currentContinuation = nil
+            clearDraftRewrite()
             continuationEngine.cancel()
             overlay.hide()
             syncHotkeyState()
@@ -1099,6 +1113,7 @@ final class PredictionCoordinator {
         dualTrackState = DualTrackOverlayState()
         fastReactionContext = nil
         currentContinuation = nil
+        clearDraftRewrite()
 
         let preCheck = isSnapshotPreAllowed(snapshot)
         let syncPreAllowed = preCheck.allowed
@@ -2283,6 +2298,130 @@ final class PredictionCoordinator {
         syncHotkeyState()
     }
 
+    private func isDraftChatAllowed(_ snapshot: AXChatSnapshot) async -> Bool {
+        if isSnapshotPreAllowed(snapshot).allowed { return true }
+        if snapshot.isThread, let resolved = visibleChatContext, resolved.isThread {
+            return isResolvedContextAllowed(resolved)
+        }
+        return await isAllowed(chatName: snapshot.parentChatName.isEmpty ? snapshot.chatName : snapshot.parentChatName)
+    }
+
+    /// Turns the keywords in the input box into one sentence. The draft only changes after the user accepts it.
+    private func rewriteDraft(_ snapshot: AXChatSnapshot) {
+        let epoch = conversation.epoch
+        let draft = snapshot.draftText
+        continuationEngine.cancel()
+        currentContinuation = nil
+        clearDraftRewrite()
+        draftRewrite = (epoch, draft, nil)
+        draftRewriteTask = Task { [weak self] in
+            guard let self else { return }
+            let isCurrent = { !Task.isCancelled && self.axMonitor.isLarkFrontmost && self.draftRewrite.map { $0.epoch == epoch && $0.draft == draft } ?? false }
+            let allowed = await self.isDraftChatAllowed(snapshot)
+            guard isCurrent() else { return }
+            guard allowed else {
+                AppLog.info("Skipped draft rewrite: chat not allowed by whitelist/mute policy")
+                self.clearDraftRewrite()
+                self.overlay.hide()
+                self.syncHotkeyState()
+                return
+            }
+            if let refusal = DraftComposer.refusal(draft: draft, hasRichContent: self.axMonitor.inputHasRichContent()) {
+                await self.showDraftRewriteNote(refusal, snapshot: snapshot)
+                return
+            }
+            self.showDraftRewrite(.working, snapshot: snapshot)
+            do {
+                let raw = try await self.requestSentence(for: snapshot)
+                guard isCurrent() else { return }
+                guard let sentence = DraftComposer.clean(raw, draft: draft) else {
+                    await self.showDraftRewriteNote("没看懂这几个词，换个说法试试", snapshot: snapshot)
+                    return
+                }
+                self.draftRewrite = (epoch, draft, sentence)
+                self.showDraftRewrite(.ready(sentence), snapshot: snapshot)
+                AppLog.info("Draft rewrite ready draftLen=\(draft.count) sentenceLen=\(sentence.count)")
+            } catch {
+                guard isCurrent(), !CancellationCheck.isCancelled(error) else { return }
+                AppLog.error("Draft rewrite failed: \(error.localizedDescription)")
+                await self.showDraftRewriteNote("这次没写出来，再按一次 ⌃⌥P 试试", snapshot: snapshot)
+            }
+        }
+    }
+
+    private func requestSentence(for snapshot: AXChatSnapshot) async throws -> String {
+        if config.mockMode { return "\(snapshot.draftText)，你看行吗" }
+        let owner = await contextProvider.currentOwnerProfile()
+        let resolved = visibleChatContext
+        let policy = activePolicy.effectivePolicy(
+            forChatId: resolved?.chatId ?? "",
+            chatName: snapshot.parentChatName.isEmpty ? snapshot.chatName : snapshot.parentChatName
+        )
+        let system = PromptBuilder.buildSentenceSystemInstruction(
+            owner: owner, styleSamples: config.styleSamples + policy.extraStyleSamples, chatToneNote: policy.chatToneNote)
+        let prompt = PromptBuilder.buildSentenceUserPrompt(
+            chatName: snapshot.chatName, messages: resolved?.messages ?? Self.messagesOnScreen(snapshot),
+            draftText: snapshot.draftText, owner: owner)
+        switch config.mainModelProvider {
+        case .openRouter:
+            let key = try keychain.loadSecret(service: config.openRouterKeychainService, account: config.openRouterKeychainAccount)
+            return try await openRouter.predictDraftText(
+                task: .sentence, apiKey: key, baseURL: config.openRouterBaseURL, model: config.normalizedOpenRouterModelId,
+                systemInstruction: system, userPrompt: prompt).text
+        case .gemini:
+            let key = try keychain.loadSecret(service: config.keychainService, account: config.keychainAccount)
+            return try await gemini.predictDraftText(
+                task: .sentence, apiKey: key, model: config.model, systemInstruction: system, userPrompt: prompt).text
+        }
+    }
+
+    private func showDraftRewrite(_ state: DraftRewriteState, snapshot: AXChatSnapshot) {
+        overlay.show(.draftRewrite(state), windowFrameCG: snapshot.windowFrameCG, inputBoxFrameCG: snapshot.inputBoxFrameCG)
+        syncHotkeyState()
+    }
+
+    private func showDraftRewriteNote(_ note: String, snapshot: AXChatSnapshot) async {
+        showDraftRewrite(.note(note), snapshot: snapshot)
+        try? await Task.sleep(nanoseconds: 2_400_000_000)
+        guard !Task.isCancelled else { return }
+        clearDraftRewrite()
+        overlay.hide()
+        syncHotkeyState()
+    }
+
+    private func clearDraftRewrite() {
+        draftRewriteTask?.cancel()
+        draftRewriteTask = nil
+        draftRewrite = nil
+    }
+
+    private func acceptDraftRewrite() {
+        guard let rewrite = draftRewrite, let sentence = rewrite.sentence else { return }
+        let isTargetCurrent = { [weak self] in
+            guard let self else { return false }
+            return self.isStillShowing(epoch: rewrite.epoch) && self.currentSnapshot?.draftText == rewrite.draft
+        }
+        guard isTargetCurrent() else {
+            AppLog.info("Draft rewrite skipped: draft or conversation changed since it was shown")
+            return
+        }
+        // Safety redline: replaces the draft only; sending stays with the user.
+        paster.paste(
+            text: sentence,
+            intoLarkPid: axMonitor.currentLarkPid,
+            inputElement: axMonitor.latestInputElement,
+            inputBoxFrameCG: axMonitor.latestInputFrameCG,
+            sendEnterAfterPaste: false,
+            preserveCaret: true,
+            replacingDraft: rewrite.draft,
+            isTargetCurrent: isTargetCurrent,
+            onPasted: { [weak self] in self?.continuationEngine.noteFinishedDraft(sentence) }
+        )
+        clearDraftRewrite()
+        overlay.hide()
+        syncHotkeyState()
+    }
+
     private func handleLarkEnterPressed() {
         let snap = currentSnapshot
         let trimmedDraft = snap?.draftText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2301,6 +2440,7 @@ final class PredictionCoordinator {
         }
         continuationEngine.cancel()
         currentContinuation = nil
+        clearDraftRewrite()
         cancelDebounce()
         if reactionFeedbackTask == nil && (overlay.isVisible || predictionTask != nil || fastReactionTask != nil) {
             predictionGeneration &+= 1
@@ -2368,6 +2508,7 @@ final class PredictionCoordinator {
         currentReactions = []
         currentReactionTargetMessageId = ""
         currentContinuation = nil
+        clearDraftRewrite()
         overlay.hide()
         syncHotkeyState()
     }
@@ -2397,6 +2538,7 @@ final class PredictionCoordinator {
         currentReactions = []
         currentReactionTargetMessageId = ""
         currentContinuation = nil
+        clearDraftRewrite()
         overlay.hide()
         syncHotkeyState()
     }
@@ -2954,7 +3096,7 @@ final class PredictionCoordinator {
             isLarkFrontmost: axMonitor.isLarkFrontmost,
             isOverlayVisible: overlay.isVisible,
             suggestionCount: currentSuggestions.count,
-            isContinuationVisible: currentContinuation != nil
+            isContinuationVisible: currentContinuation != nil || draftRewrite?.sentence != nil
         )
     }
 }

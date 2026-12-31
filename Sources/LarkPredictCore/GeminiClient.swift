@@ -196,7 +196,8 @@ public final class GeminiClient: @unchecked Sendable {
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
-    public static func buildContinuationRequestBody(
+    public static func buildDraftTextRequestBody(
+        task: DraftTextTask = .continuation,
         model: String,
         systemInstruction: String,
         userPrompt: String
@@ -220,9 +221,9 @@ public final class GeminiClient: @unchecked Sendable {
                 "responseSchema": [
                     "type": "OBJECT",
                     "properties": [
-                        "continuation": ["type": "STRING"],
+                        task.rawValue: ["type": "STRING"],
                     ],
-                    "required": ["continuation"],
+                    "required": [task.rawValue],
                 ],
             ],
         ]
@@ -305,16 +306,18 @@ public final class GeminiClient: @unchecked Sendable {
         return (parsed.reactions, metrics)
     }
 
-    public func predictContinuation(
+    public func predictDraftText(
+        task: DraftTextTask = .continuation,
         apiKey: String,
         model: String,
         systemInstruction: String,
         userPrompt: String
-    ) async throws -> (continuation: String, metrics: PredictionMetrics) {
+    ) async throws -> (text: String, metrics: PredictionMetrics) {
         guard let url = Self.endpointURL(for: model) else {
             throw GeminiClientError.invalidEndpoint
         }
-        let bodyData = try Self.buildContinuationRequestBody(
+        let bodyData = try Self.buildDraftTextRequestBody(
+            task: task,
             model: model,
             systemInstruction: systemInstruction,
             userPrompt: userPrompt
@@ -325,7 +328,7 @@ public final class GeminiClient: @unchecked Sendable {
         let elapsedMs = Int(started.duration(to: .now).components.seconds * 1000)
             + Int(started.duration(to: .now).components.attoseconds / 1_000_000_000_000_000)
 
-        let parsed = try Self.parseContinuationEnvelope(from: data)
+        let parsed = try Self.parseDraftTextEnvelope(from: data, task: task)
         let metrics = PredictionMetrics(
             model: model,
             thinkingLevel: Self.thinkingLevel(for: model),
@@ -336,8 +339,8 @@ public final class GeminiClient: @unchecked Sendable {
             candidateTokens: parsed.candidateTokens,
             usedVisualContext: false
         )
-        AppLog.info("Gemini continuation model=\(metrics.model) level=\(metrics.thinkingLevel) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms")
-        return (parsed.continuation, metrics)
+        AppLog.info("Gemini \(task.rawValue) model=\(metrics.model) level=\(metrics.thinkingLevel) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms")
+        return (parsed.text, metrics)
     }
 
     public static func buildStrategyDiagnosisRequestBody(
@@ -1064,10 +1067,6 @@ public final class GeminiClient: @unchecked Sendable {
         return (reactions, promptTokens, thoughtsTokens, candidateTokens)
     }
 
-    private struct RawContinuationJSON: Decodable {
-        let continuation: String
-    }
-
     public static func parseSuggestionsEnvelope(from data: Data) throws -> (
         suggestions: [ReplySuggestion],
         promptTokens: Int,
@@ -1118,8 +1117,8 @@ public final class GeminiClient: @unchecked Sendable {
         return (cleaned, reactions, AskLine.clean(decoded.ask), promptTokens, thoughtsTokens, candidateTokens)
     }
 
-    public static func parseContinuationEnvelope(from data: Data) throws -> (
-        continuation: String,
+    public static func parseDraftTextEnvelope(from data: Data, task: DraftTextTask = .continuation) throws -> (
+        text: String,
         promptTokens: Int,
         thoughtsTokens: Int,
         candidateTokens: Int
@@ -1127,13 +1126,14 @@ public final class GeminiClient: @unchecked Sendable {
         let (text, promptTokens, thoughtsTokens, candidateTokens) = try extractFirstTextPart(from: data)
         let cleanedText = stripMarkdownCodeFences(text)
         guard let innerData = cleanedText.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(RawContinuationJSON.self, from: innerData) else {
+              let decoded = try? JSONSerialization.jsonObject(with: innerData) as? [String: Any],
+              let draftText = decoded[task.rawValue] as? String else {
             if extractFinishReason(from: data) == "MAX_TOKENS" {
                 throw GeminiClientError.truncatedMaxTokens
             }
             throw GeminiClientError.malformedJSON
         }
-        return (decoded.continuation.trimmingCharacters(in: .newlines), promptTokens, thoughtsTokens, candidateTokens)
+        return (draftText.trimmingCharacters(in: .newlines), promptTokens, thoughtsTokens, candidateTokens)
     }
 
     public static func parseStrategyDiagnosisEnvelope(from data: Data) throws -> (

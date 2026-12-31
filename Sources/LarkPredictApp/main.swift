@@ -92,7 +92,7 @@ if CommandLine.arguments.contains("--smoke-test") {
                 messages: [],
                 draftText: "收到，我这就"
             )
-            let (cont, m2) = try await gemini.predictContinuation(
+            let (cont, m2) = try await gemini.predictDraftText(
                 apiKey: apiKey,
                 model: "gemini-3.5-flash-lite",
                 systemInstruction: contSys,

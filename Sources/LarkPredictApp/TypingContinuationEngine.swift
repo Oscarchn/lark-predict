@@ -13,6 +13,12 @@ final class TypingContinuationEngine {
         debounceTask = nil
     }
 
+    /// Marks a draft as complete, so no continuation is offered for it.
+    func noteFinishedDraft(_ draftText: String) {
+        lastObservedDraft = AXTextCleaner.stripInvisible(draftText)
+        cancel()
+    }
+
     func handleDraftChanged(
         chatName: String,
         draftText: String,
@@ -103,22 +109,22 @@ final class TypingContinuationEngine {
             do {
                 let rawContinuation: String
                 if useOpenRouter, let orKey = openRouterKey {
-                    let result = try await openRouter.predictContinuation(
+                    let result = try await openRouter.predictDraftText(
                         apiKey: orKey,
                         baseURL: config.openRouterBaseURL,
                         model: config.normalizedOpenRouterModelId,
                         systemInstruction: sys,
                         userPrompt: prompt
                     )
-                    rawContinuation = result.continuation
+                    rawContinuation = result.text
                 } else if let gKey = geminiKey {
-                    let result = try await gemini.predictContinuation(
+                    let result = try await gemini.predictDraftText(
                         apiKey: gKey,
                         model: config.continuationModel,
                         systemInstruction: sys,
                         userPrompt: prompt
                     )
-                    rawContinuation = result.continuation
+                    rawContinuation = result.text
                 } else {
                     return
                 }

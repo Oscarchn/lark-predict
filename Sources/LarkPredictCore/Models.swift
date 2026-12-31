@@ -431,6 +431,14 @@ public struct DualTrackOverlayState: Equatable, Sendable {
     }
 }
 
+/// Progress of turning a keyword draft into one sentence.
+public enum DraftRewriteState: Equatable, Sendable {
+    case working
+    case ready(String)
+    /// Why there is no sentence.
+    case note(String)
+}
+
 /// Overlay display state rendered by `OverlayPanelController`.
 public enum OverlayDisplayState: Equatable, Sendable {
     case hidden
@@ -438,6 +446,7 @@ public enum OverlayDisplayState: Equatable, Sendable {
     case loadingWithReactions([ReactionSuggestion])
     case suggestions([ReplySuggestion], reactions: [ReactionSuggestion] = [], usedVisual: Bool, reactionsLoading: Bool = false, ask: String? = nil)
     case continuation(String)
+    case draftRewrite(DraftRewriteState)
     case reactionFeedback(ReactionFeedbackState)
 }
 

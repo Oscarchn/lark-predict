@@ -24,6 +24,7 @@ final class OverlayViewModel: ObservableObject {
     var onSelectReaction: ((ReactionSuggestion) -> Void)?
     var onUndoReaction: (() -> Void)?
     var onAcceptContinuation: ((String) -> Void)?
+    var onAcceptDraftRewrite: (() -> Void)?
     var onRefresh: (() -> Void)?
     var onDismiss: (() -> Void)?
 }
@@ -42,6 +43,9 @@ final class OverlayPanelController {
     }
     var onAcceptContinuation: ((String) -> Void)? {
         didSet { viewModel.onAcceptContinuation = onAcceptContinuation }
+    }
+    var onAcceptDraftRewrite: (() -> Void)? {
+        didSet { viewModel.onAcceptDraftRewrite = onAcceptDraftRewrite }
     }
     var onRefreshRequested: (() -> Void)? {
         didSet { viewModel.onRefresh = onRefreshRequested }
@@ -300,6 +304,10 @@ private struct OverlayBarView: View {
                 continuationBody(suffix: suffix)
                 actionCluster(showRefresh: false)
 
+            case .draftRewrite(let rewrite):
+                draftRewriteBody(rewrite)
+                actionCluster(showRefresh: false)
+
             case .reactionFeedback(let feedback):
                 reactionFeedbackBody(feedback)
                 actionCluster(showRefresh: false)
@@ -485,10 +493,37 @@ private struct OverlayBarView: View {
         .liquidGlassSurface(in: Capsule(), interactive: true)
     }
 
+    @ViewBuilder
+    private func draftRewriteBody(_ rewrite: DraftRewriteState) -> some View {
+        switch rewrite {
+        case .working:
+            HStack(spacing: 9) {
+                WashiThinkingDots()
+                Text("正在连成一句")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(LiquidGlassTokens.inkSecondary(for: colorScheme))
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 3)
+            .liquidGlassSurface(in: Capsule(), interactive: false)
+        case .ready(let sentence):
+            tabPill(label: "替换", text: sentence, maxTextWidth: 460, lineLimit: 3) { viewModel.onAcceptDraftRewrite?() }
+        case .note(let note):
+            Text(note)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(LiquidGlassTokens.inkSecondary(for: colorScheme))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 3)
+                .liquidGlassSurface(in: Capsule(), interactive: false)
+        }
+    }
+
     private func continuationBody(suffix: String) -> some View {
-        Button {
-            viewModel.onAcceptContinuation?(suffix)
-        } label: {
+        tabPill(label: "续写", text: suffix, maxTextWidth: 320, lineLimit: 1) { viewModel.onAcceptContinuation?(suffix) }
+    }
+
+    private func tabPill(label: String, text: String, maxTextWidth: CGFloat, lineLimit: Int, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack(spacing: 7) {
                 Text("Tab")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -503,15 +538,15 @@ private struct OverlayBarView: View {
                         RoundedRectangle(cornerRadius: 4, style: .continuous)
                             .strokeBorder(LiquidGlassTokens.rim(for: colorScheme), lineWidth: 0.6)
                     )
-                Text("续写")
+                Text(label)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(LiquidGlassTokens.inkMuted(for: colorScheme))
-                Text(suffix)
+                Text(text)
                     .font(.system(size: 12.5, weight: .regular))
                     .foregroundStyle(LiquidGlassTokens.ink(for: colorScheme))
-                    .lineLimit(1)
+                    .lineLimit(lineLimit)
                     .truncationMode(.tail)
-                    .frame(maxWidth: 320, alignment: .leading)
+                    .frame(maxWidth: maxTextWidth, alignment: .leading)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 2)
