@@ -615,6 +615,16 @@ namespace LarkPredictWin
                     || GlobalInputHook.IsHeldKeyRepeat(0x32, 0x31, 500, 0)
                     || GlobalInputHook.IsHeldKeyRepeat(0, 0, 0, 0))
                     throw new Exception("IsHeldKeyRepeat must only swallow auto-repeat of the adopted digit");
+                var shownAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                if (PredictionFlowGuard.CooldownRemainingMs(shownAt, shownAt.AddSeconds(3), 8, false) != 5000
+                    || PredictionFlowGuard.CooldownRemainingMs(shownAt, shownAt.AddSeconds(8), 8, false) != 0
+                    || PredictionFlowGuard.CooldownRemainingMs(DateTime.MinValue, shownAt, 8, false) != 0
+                    || PredictionFlowGuard.CooldownRemainingMs(shownAt, shownAt.AddSeconds(-60), 8, false) != 8000)
+                    throw new Exception("CooldownRemainingMs returned a wrong wait");
+                if (PredictionFlowGuard.CooldownRemainingMs(shownAt, shownAt.AddSeconds(3), 8, true) != 0)
+                    throw new Exception("Switching chats must be exempt from the cooldown");
+                if (!PredictionFlowGuard.IsStalePrediction("fp1", "fp2") || PredictionFlowGuard.IsStalePrediction("fp1", "fp1"))
+                    throw new Exception("IsStalePrediction must only match pills of another message");
 
                 // 9c. Zero-PowerShell native in-place executable swap & --wait-pid parser
                 if (ParseWaitPidArg(new[] { "--wait-pid=4242" }) != 4242
@@ -699,6 +709,19 @@ namespace LarkPredictWin
         {
             return callerCancelled && ex is OperationCanceledException;
         }
+
+        public static int CooldownRemainingMs(DateTime lastShownUtc, DateTime nowUtc, double cooldownSeconds, bool isChatSwitch)
+        {
+            if (isChatSwitch) return 0;
+            double totalMs = Math.Max(0, cooldownSeconds * 1000);
+            double remaining = totalMs - (nowUtc - lastShownUtc).TotalMilliseconds;
+            return (int)Math.Ceiling(Math.Max(0, Math.Min(totalMs, remaining)));
+        }
+
+        public static bool IsStalePrediction(string predictionFp, string latestFp)
+        {
+            return !string.Equals(predictionFp ?? "", latestFp ?? "", StringComparison.Ordinal);
+        }
     }
 
     internal sealed class WinCoordinator : IDisposable
@@ -746,12 +769,16 @@ namespace LarkPredictWin
         private DispatcherTimer _reactionFeedbackTimer;
         private DispatcherTimer _burstDebounceTimer;
         private string _burstDebounceChat = "";
+        private DispatcherTimer _cooldownRetryTimer;
+        private string _cooldownRetryChat = "";
+        private string _cooldownRetryFingerprint = "";
         private readonly DraftAdoptionTracker _draftTracker = new DraftAdoptionTracker();
 
         private FeishuChatSnapshot _latestSnap;
         private DualTrackOverlayState _dualTrack = new DualTrackOverlayState();
         private LarkCliResolvedContext _activeLarkCtx;
         private List<ReplySuggestion> _currentSuggestions = new List<ReplySuggestion>();
+        private string _currentSuggestionsFingerprint = "";
         private bool _lastUsedVisual;
         private bool _lastIsMock;
         private string _lastChatName = "";
@@ -972,6 +999,9 @@ namespace LarkPredictWin
                 if (!string.IsNullOrWhiteSpace(_latestSnap.DraftText) || _latestSnap.IsLastMessageFromSelf) return;
                 TriggerPrediction(false);
             };
+
+            _cooldownRetryTimer = new DispatcherTimer(DispatcherPriority.Normal, _ui);
+            _cooldownRetryTimer.Tick += (s, e) => RetryAfterCooldown();
 
             // Reaction feedback / 3s undo auto-hide timer
             _reactionFeedbackTimer = new DispatcherTimer(DispatcherPriority.Normal, _ui)
@@ -1522,7 +1552,7 @@ namespace LarkPredictWin
             if (debounceMs <= 0)
             {
                 if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
-                TriggerPrediction(false);
+                TriggerPrediction(false, chatSwitched);
             }
             else
             {
@@ -1554,7 +1584,57 @@ namespace LarkPredictWin
             return false;
         }
 
-        private void TriggerPrediction(bool isManual)
+        private void BlockByGate(GateReason reason, EffectiveChatPolicy effPolicy, string blockedFp)
+        {
+            _telemetry.RecordGate(effPolicy.PolicyVersion, reason);
+            _lastTriggeredFingerprint = blockedFp;
+            if (!PredictionFlowGuard.IsStalePrediction(_currentSuggestionsFingerprint, blockedFp)) return;
+
+            CancelPendingPrediction();
+            if (_overlay.IsBarVisible)
+            {
+                _overlay.HideBar();
+                AppLog.Info("Overlay hidden: newer message blocked by gate " + reason);
+            }
+            _hook.IsOverlayVisible = false;
+            _hook.IsContinuationVisible = false;
+            _hook.SuggestionCount = 0;
+        }
+
+        private void ScheduleCooldownRetry(string chat, string blockedFp, int remainingMs)
+        {
+            if (_cooldownRetryTimer == null) return;
+            _cooldownRetryChat = chat;
+            _cooldownRetryFingerprint = blockedFp;
+            _cooldownRetryTimer.Stop();
+            _cooldownRetryTimer.Interval = TimeSpan.FromMilliseconds(remainingMs + 50);
+            _cooldownRetryTimer.Start();
+        }
+
+        private void RetryAfterCooldown()
+        {
+            _cooldownRetryTimer.Stop();
+            var snap = _latestSnap;
+            if (snap == null || !string.Equals(snap.ChatName ?? "", _cooldownRetryChat, StringComparison.Ordinal)) return;
+
+            // Busy right now (left Feishu, typing, reaction feedback): let the next idle snapshot trigger it instead
+            if (!_lastFrontmost || _isShowingReactionFeedback || !string.IsNullOrWhiteSpace(snap.DraftText))
+            {
+                if (string.Equals(_lastTriggeredFingerprint, _cooldownRetryFingerprint, StringComparison.Ordinal))
+                {
+                    _lastTriggeredFingerprint = "";
+                }
+                return;
+            }
+
+            // A newer message still settling in the burst debounce triggers by itself
+            if (_burstDebounceTimer != null && _burstDebounceTimer.IsEnabled) return;
+            if (!_cfg.Enabled || !_cfg.IsChatAllowed(snap.ChatName) || snap.IsLastMessageFromSelf) return;
+            if (_dismissedFingerprints.Contains(snap.ContentFingerprint)) return;
+            TriggerPrediction(false);
+        }
+
+        private void TriggerPrediction(bool isManual, bool isChatSwitch = false)
         {
             var snap = _latestSnap;
             if (snap == null || string.IsNullOrEmpty(snap.ChatName))
@@ -1595,35 +1675,35 @@ namespace LarkPredictWin
                     {
                         _quietTracker.IsQuiet(impressionKey, convKey, chatKey, _activeChatType, effPolicy, snapMentioned, false, true);
                     }
-                    _telemetry.RecordGate(effPolicy.PolicyVersion, gateReject.Value);
-                    _lastTriggeredFingerprint = incomingFp;
+                    BlockByGate(gateReject.Value, effPolicy, incomingFp);
                     return;
                 }
 
                 if (_quietTracker.IsQuiet(impressionKey, convKey, chatKey, _activeChatType, effPolicy, snapMentioned, false, false))
                 {
-                    _telemetry.RecordGate(effPolicy.PolicyVersion, GateReason.QuietMode);
-                    _lastTriggeredFingerprint = incomingFp;
+                    BlockByGate(GateReason.QuietMode, effPolicy, incomingFp);
                     return;
                 }
 
                 DateTime lastShown;
-                if (_chatLastShownUtc.TryGetValue(chatKey, out lastShown)
-                    && (DateTime.UtcNow - lastShown).TotalSeconds < effPolicy.CooldownSeconds)
+                int cooldownMs = _chatLastShownUtc.TryGetValue(chatKey, out lastShown)
+                    ? PredictionFlowGuard.CooldownRemainingMs(lastShown, DateTime.UtcNow, effPolicy.CooldownSeconds, isChatSwitch)
+                    : 0;
+                if (cooldownMs > 0)
                 {
-                    _telemetry.RecordGate(effPolicy.PolicyVersion, GateReason.Cooldown);
-                    _lastTriggeredFingerprint = incomingFp;
+                    BlockByGate(GateReason.Cooldown, effPolicy, incomingFp);
+                    ScheduleCooldownRetry(chatKey, incomingFp, cooldownMs);
                     return;
                 }
 
                 if (effPolicy.SuppressUnlessMentioned && !_cfg.LarkCliEnabled && !snapMentioned)
                 {
-                    _telemetry.RecordGate(effPolicy.PolicyVersion, GateReason.GroupMentionGate);
-                    _lastTriggeredFingerprint = incomingFp;
+                    BlockByGate(GateReason.GroupMentionGate, effPolicy, incomingFp);
                     return;
                 }
             }
 
+            if (_cooldownRetryTimer != null) _cooldownRetryTimer.Stop();
             _lastTriggeredFingerprint = incomingFp;
             _activeImpressionKey = impressionKey;
             _activeConversationKey = convKey;
@@ -1652,6 +1732,7 @@ namespace LarkPredictWin
                     Reactions = mockRx
                 };
                 _currentSuggestions = mocks;
+                _currentSuggestionsFingerprint = incomingFp;
                 _lastUsedVisual = false;
                 _lastIsMock = true;
                 _overlay.ShowDualTrack(_dualTrack, _cfg.Model, snap, ShouldUseDarkOverlay(snap), _cfg.AdoptAction == "send");
@@ -1696,6 +1777,7 @@ namespace LarkPredictWin
                     Reactions = useRx
                 };
                 _currentSuggestions = _dualTrack.Suggestions;
+                _currentSuggestionsFingerprint = incomingFp;
                 _lastUsedVisual = cachedVis;
                 _lastIsMock = false;
                 if (_dualTrack.ShouldBeVisible)
@@ -1727,6 +1809,7 @@ namespace LarkPredictWin
                 ReactionStatus = wantReactions ? ReactionTrackStatus.Loading : ReactionTrackStatus.Disabled
             };
             _currentSuggestions = new List<ReplySuggestion>();
+            _currentSuggestionsFingerprint = incomingFp;
             _lastIsMock = false;
             _trackAInFlight = true;
             _trackBInFlight = wantReactions;
@@ -3283,6 +3366,7 @@ namespace LarkPredictWin
             if (_typingPauseTimer != null) _typingPauseTimer.Stop();
             if (_reactionFeedbackTimer != null) _reactionFeedbackTimer.Stop();
             if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
+            if (_cooldownRetryTimer != null) _cooldownRetryTimer.Stop();
             CancelPendingPaste("exit");
             if (_updateInitialTimer != null) _updateInitialTimer.Stop();
             if (_updatePeriodicTimer != null) _updatePeriodicTimer.Stop();
