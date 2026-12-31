@@ -633,6 +633,13 @@ namespace LarkPredictWin
                     || PasteTargetGuard.Decide("A群", null) != PasteTargetDecision.Unreadable
                     || PasteTargetGuard.Decide("", "") != PasteTargetDecision.Unreadable)
                     throw new Exception("PasteTargetGuard must block when the chat is unknown");
+                if (PasteTargetGuard.Decide("A群", "A群", "我看", "我看\r\n") != PasteTargetDecision.Paste
+                    || PasteTargetGuard.Decide("A群", "A群", null, "随便") != PasteTargetDecision.Paste)
+                    throw new Exception("PasteTargetGuard must allow the draft the continuation was generated from");
+                if (PasteTargetGuard.Decide("A群", "A群", "我看", "我看看") != PasteTargetDecision.DraftChanged
+                    || PasteTargetGuard.Decide("A群", "A群", "我看", null) != PasteTargetDecision.DraftChanged
+                    || PasteTargetGuard.Decide("A群", "B群", "我看", "我看") != PasteTargetDecision.ChatChanged)
+                    throw new Exception("PasteTargetGuard must block a continuation for another draft or chat");
 
                 // 9c. Zero-PowerShell native in-place executable swap & --wait-pid parser
                 if (ParseWaitPidArg(new[] { "--wait-pid=4242" }) != 4242
@@ -736,20 +743,28 @@ namespace LarkPredictWin
     {
         Paste,
         Unreadable,
-        ChatChanged
+        ChatChanged,
+        DraftChanged
     }
 
     internal static class PasteTargetGuard
     {
         /// <summary>
-        /// Compares the chat a text was generated for with a fresh read taken right before pasting.
+        /// Compares the chat (and, for a continuation, the draft) a text was generated for with a fresh read taken
+        /// right before pasting. A null <paramref name="expectedDraft"/> skips the draft check.
         /// </summary>
-        public static PasteTargetDecision Decide(string expectedChat, string currentChat)
+        public static PasteTargetDecision Decide(string expectedChat, string currentChat, string expectedDraft = null, string currentDraft = null)
         {
             if (string.IsNullOrEmpty(expectedChat) || string.IsNullOrEmpty(currentChat)) return PasteTargetDecision.Unreadable;
-            return string.Equals(expectedChat, currentChat, StringComparison.Ordinal)
-                ? PasteTargetDecision.Paste
-                : PasteTargetDecision.ChatChanged;
+            if (!string.Equals(expectedChat, currentChat, StringComparison.Ordinal)) return PasteTargetDecision.ChatChanged;
+            if (expectedDraft == null || string.Equals(TrimNewlines(expectedDraft), TrimNewlines(currentDraft), StringComparison.Ordinal))
+                return PasteTargetDecision.Paste;
+            return PasteTargetDecision.DraftChanged;
+        }
+
+        private static string TrimNewlines(string draft)
+        {
+            return (draft ?? "").TrimEnd('\r', '\n');
         }
     }
 
@@ -2542,10 +2557,22 @@ namespace LarkPredictWin
 
         private void AcceptContinuation()
         {
+            if (_pendingPaste != null || _latestSnap == null) return;
             if (string.IsNullOrWhiteSpace(_activeContinuationSuffix)) return;
-            string suffix = _activeContinuationSuffix;
-            string expectedNextDraft = (_activeContinuationDraft ?? "") + suffix;
-            var snap = _latestSnap;
+
+            BeginPaste(new PasteRequest
+            {
+                IsContinuation = true,
+                Text = _activeContinuationSuffix,
+                Chat = _activeContinuationChat,
+                Draft = _activeContinuationDraft ?? "",
+                WindowHwnd = _latestSnap.WindowHwnd
+            });
+        }
+
+        private void CompleteContinuation(PasteRequest req)
+        {
+            string expectedNextDraft = req.Draft + req.Text;
             CancelTypingContinuation();
             _lastObservedDraft = expectedNextDraft;
             _activeContinuationDraft = expectedNextDraft;
@@ -2554,10 +2581,7 @@ namespace LarkPredictWin
             _hook.IsOverlayVisible = false;
             _hook.IsContinuationVisible = false;
             _hook.SuggestionCount = 0;
-
-            // Safety redline: Tab continuation ONLY pastes suffix at current caret; NEVER clicks mid-box and NEVER auto-sends!
-            ClipboardPaster.PasteIntoFeishu(suffix, snap, _ui, () => true, issued => { }, true);
-            AppLog.Info("Accepted Tab continuation len=" + suffix.Length);
+            AppLog.Info("Accepted Tab continuation len=" + req.Text.Length);
         }
 
         private void CancelTypingContinuation()
@@ -2604,8 +2628,10 @@ namespace LarkPredictWin
 
         private sealed class PasteRequest
         {
+            public bool IsContinuation;
             public string Text;
             public string Chat;
+            public string Draft; // Continuation only: the draft it was generated from
             public IntPtr WindowHwnd;
             public int SuggestionIndex;
             public bool WillAutoSend;
@@ -2658,7 +2684,9 @@ namespace LarkPredictWin
         private void HandlePasteCheck(PasteRequest req, FeishuChatSnapshot fresh)
         {
             if (!ReferenceEquals(_pendingPaste, req)) return;
-            var decision = PasteTargetGuard.Decide(req.Chat, fresh != null ? fresh.ChatName : "");
+            var decision = PasteTargetGuard.Decide(
+                req.Chat, fresh != null ? fresh.ChatName : "",
+                req.Draft, fresh != null ? fresh.DraftText : "");
             if (decision == PasteTargetDecision.Paste)
             {
                 IssuePaste(req, fresh);
@@ -2678,6 +2706,7 @@ namespace LarkPredictWin
 
         private void IssuePaste(PasteRequest req, FeishuChatSnapshot snap)
         {
+            // Safety redline: Tab continuation ONLY pastes suffix at current caret; NEVER clicks mid-box and NEVER auto-sends!
             ClipboardPaster.PasteIntoFeishu(req.Text, snap, _ui,
                 () => ReferenceEquals(_pendingPaste, req),
                 issued =>
@@ -2688,8 +2717,10 @@ namespace LarkPredictWin
                         return;
                     }
                     _pendingPaste = null;
-                    CompleteAdoption(req, snap);
-                });
+                    if (req.IsContinuation) CompleteContinuation(req);
+                    else CompleteAdoption(req, snap);
+                },
+                req.IsContinuation);
         }
 
         // Runs only after Ctrl+V was really issued, so a failed paste keeps the pills and is never counted as adopted.
