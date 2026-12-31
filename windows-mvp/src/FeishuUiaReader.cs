@@ -198,22 +198,40 @@ namespace LarkPredictWin
 
         public bool IsForegroundFeishu(out IntPtr hwnd, out RECT rect)
         {
+            hwnd = GetForegroundWindow();
+            if (TryGetFeishuRect(hwnd, out rect)) return true;
             hwnd = IntPtr.Zero;
+            return false;
+        }
+
+        /// <summary>
+        /// Window a paste would land in: the foreground Feishu window, or <paramref name="lastFeishuHwnd"/>
+        /// when one of our own windows is in front of it.
+        /// </summary>
+        public bool TryGetPasteTarget(IntPtr lastFeishuHwnd, out IntPtr hwnd, out RECT rect)
+        {
+            if (IsForegroundFeishu(out hwnd, out rect)) return true;
+            uint pid;
+            GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+            if (pid != (uint)Process.GetCurrentProcess().Id || !TryGetFeishuRect(lastFeishuHwnd, out rect)) return false;
+            hwnd = lastFeishuHwnd;
+            return true;
+        }
+
+        private static bool TryGetFeishuRect(IntPtr hwnd, out RECT rect)
+        {
             rect = default(RECT);
-            IntPtr fg = GetForegroundWindow();
-            if (fg == IntPtr.Zero || !IsWindowVisible(fg) || IsIconic(fg)) return false;
+            if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
 
             uint pid;
-            GetWindowThreadProcessId(fg, out pid);
+            GetWindowThreadProcessId(hwnd, out pid);
             if (pid == 0) return false;
             string proc = "";
             try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { return false; }
             if (!Regex.IsMatch(proc, "^(Feishu|Lark)", RegexOptions.IgnoreCase)) return false;
 
-            if (!GetWindowRect(fg, out rect)) return false;
-            if (rect.Width < 300 || rect.Height < 250) return false;
-            hwnd = fg;
-            return true;
+            if (!GetWindowRect(hwnd, out rect)) return false;
+            return rect.Width >= 300 && rect.Height >= 250;
         }
 
         public bool FindAnyVisibleFeishu(out IntPtr hwnd, out RECT rect)
