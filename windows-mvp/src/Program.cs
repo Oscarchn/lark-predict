@@ -640,6 +640,21 @@ namespace LarkPredictWin
                     || PasteTargetGuard.Decide("A群", "A群", "我看", null) != PasteTargetDecision.DraftChanged
                     || PasteTargetGuard.Decide("A群", "B群", "我看", "我看") != PasteTargetDecision.ChatChanged)
                     throw new Exception("PasteTargetGuard must block a continuation for another draft or chat");
+                if (ClipboardPaster.ToTypableText("好的\r\n明天\t见\n") != "好的 明天 见 ")
+                    throw new Exception("ToTypableText must never let a typed line break send the message");
+                Func<uint, string, uint[], ClipboardFormatAction> decideFormat = (f, name, all) => ClipboardFormatPolicy.Decide(f, name, all);
+                if (decideFormat(8, "", new uint[] { 2, 8 }) != ClipboardFormatAction.Copy
+                    || decideFormat(2, "", new uint[] { 2, 8 }) != ClipboardFormatAction.Skip
+                    || decideFormat(15, "", new uint[] { 15 }) != ClipboardFormatAction.Copy
+                    || decideFormat(14, "", new uint[] { 3, 14 }) != ClipboardFormatAction.CopyMetafile
+                    || decideFormat(0xC123, "HTML Format", new uint[] { 0xC123 }) != ClipboardFormatAction.Copy
+                    || decideFormat(0xC123, "FileContents", new uint[] { 15, 0xC123 }) != ClipboardFormatAction.Skip)
+                    throw new Exception("ClipboardFormatPolicy must back up images, files and rich text");
+                if (decideFormat(2, "", new uint[] { 2 }) != ClipboardFormatAction.Unsafe
+                    || decideFormat(0x80, "", new uint[] { 0x80 }) != ClipboardFormatAction.Unsafe
+                    || decideFormat(0x201, "", new uint[] { 0x201, 13 }) != ClipboardFormatAction.Unsafe
+                    || decideFormat(0xC123, "FileContents", new uint[] { 0xC123 }) != ClipboardFormatAction.Unsafe)
+                    throw new Exception("ClipboardFormatPolicy must not replace content it cannot restore");
                 if (PredictionFlowGuard.DecideResume("fp1", true, "fp1", 5000) != ResumeDecision.RestoreFromCache
                     || PredictionFlowGuard.DecideResume("fp1", false, "fp1", 5000) != ResumeDecision.PredictAgain)
                     throw new Exception("DecideResume must bring back pills of the same message");
@@ -707,7 +722,7 @@ namespace LarkPredictWin
 
                 string report = "SELF_TEST_OK version=" + AppMeta.Version
                     + " flavor=" + AppMeta.BuildFlavor.Replace(" ", "_")
-                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true nativeSwap=true postmanSprites6=true updateUi=true autoSendGuard=true flowGuard=true pasteTargetGuard=true pillResume=true uia=" + liveInfo;
+                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true nativeSwap=true postmanSprites6=true updateUi=true autoSendGuard=true flowGuard=true pasteTargetGuard=true pillResume=true clipboardPolicy=true uia=" + liveInfo;
                 File.WriteAllText(Path.Combine(AppPaths.DataDir, "self-test.txt"), report, System.Text.Encoding.UTF8);
                 AppLog.Info(report);
                 return 0;
@@ -2772,6 +2787,8 @@ namespace LarkPredictWin
             public string ConversationKey;
             public string ChatKey;
             public EffectiveChatPolicy Policy;
+            public ClipboardBackup Backup;
+            public DateTime BackupDeadlineUtc;
             public bool CheckRequested;
             public DateTime DeadlineUtc;
         }
@@ -2779,6 +2796,8 @@ namespace LarkPredictWin
         private void BeginPaste(PasteRequest req)
         {
             _pendingPaste = req;
+            req.Backup = ClipboardPaster.BeginBackup();
+            req.BackupDeadlineUtc = DateTime.UtcNow.AddMilliseconds(ClipboardPaster.BackupTimeoutMs);
             req.DeadlineUtc = DateTime.UtcNow.AddSeconds(PasteModifierTimeoutSeconds);
             if (_pendingPasteTimer == null)
             {
@@ -2805,6 +2824,8 @@ namespace LarkPredictWin
 
             // Alt from Alt+1/2/3 is usually still held; Ctrl+V only works once it is released.
             if (req.CheckRequested || ClipboardPaster.IsPasteModifierDown()) return;
+            // A slow backup must finish before the chat is checked, not between the check and the paste.
+            if (!req.Backup.IsReady && DateTime.UtcNow < req.BackupDeadlineUtc) return;
             req.CheckRequested = true;
             req.DeadlineUtc = DateTime.UtcNow.AddSeconds(PasteCheckTimeoutSeconds);
             Interlocked.Exchange(ref _pasteReadRequest, req);
@@ -2831,6 +2852,7 @@ namespace LarkPredictWin
         {
             if (_pendingPasteTimer != null) _pendingPasteTimer.Stop();
             if (_pendingPaste == null) return;
+            if (_pendingPaste.Backup != null) ClipboardPaster.Release(_pendingPaste.Backup);
             _pendingPaste = null;
             AppLog.Info("Paste cancelled: " + reason);
         }
@@ -2838,7 +2860,9 @@ namespace LarkPredictWin
         private void IssuePaste(PasteRequest req, FeishuChatSnapshot snap)
         {
             // Safety redline: Tab continuation ONLY pastes suffix at current caret; NEVER clicks mid-box and NEVER auto-sends!
-            ClipboardPaster.PasteIntoFeishu(req.Text, snap, _ui,
+            var backup = req.Backup;
+            req.Backup = null;
+            ClipboardPaster.PasteIntoFeishu(req.Text, backup, snap, _ui,
                 () => ReferenceEquals(_pendingPaste, req),
                 issued =>
                 {
