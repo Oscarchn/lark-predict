@@ -778,6 +778,9 @@ final class PredictionCoordinator {
         }
 
         let draftChatKey = currentDraftChatKey(for: snapshot)
+        if let returnAt = hotkeys.lastPlainReturnAt {
+            draftAdoptionTracker.noteEnterPressed(chatKey: draftChatKey, at: returnAt)
+        }
         switch draftAdoptionTracker.observeDraft(snapshot.draftText, chatKey: draftChatKey) {
         case .abandoned(let abandonedEventId):
             if telemetryStore.recordDraftAbandoned(eventId: abandonedEventId) {
