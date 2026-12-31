@@ -270,6 +270,13 @@ namespace LarkPredictWin
         // Neither pasting nor typing ever sends Enter; guarded send is caller-controlled.
         private static void SendWhenFocused(FeishuChatSnapshot snap, Dispatcher uiDispatcher, Func<bool> canSend, Func<bool> send, Action<bool> onFinished, bool preserveCaret)
         {
+            // Cancelled while the clipboard was busy: activating Feishu now would pull the user out of another app
+            if (!canSend())
+            {
+                onFinished(false);
+                return;
+            }
+
             // Skip clicking when preserving caret for Tab continuation
             bool needClick = !preserveCaret && snap != null && snap.HasInputBox && !snap.IsInputFocused;
             if (snap != null && snap.WindowHwnd != IntPtr.Zero)
