@@ -19,6 +19,7 @@ final class HotkeyManager {
     private var isOverlayVisible: Bool = false
     private var suggestionCount: Int = 0
     private var isContinuationVisible: Bool = false
+    private var plainReturnAt: Date?
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -29,6 +30,14 @@ final class HotkeyManager {
         lock.lock()
         defer { lock.unlock() }
         return eventTap != nil
+    }
+
+    /// When Return was last pressed in Lark. Readable before `onLarkEnterPressed` arrives on the main queue,
+    /// because Lark may already have emptied its input box by then.
+    var lastPlainReturnAt: Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return plainReturnAt
     }
 
     func updateState(
@@ -156,6 +165,9 @@ final class HotkeyManager {
 
         // Passively observe plain Return / keypad Enter in Lark (NEVER swallow the event).
         if (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter) && flags.isEmpty {
+            lock.lock()
+            plainReturnAt = Date()
+            lock.unlock()
             DispatchQueue.main.async { [weak self] in
                 self?.onLarkEnterPressed?()
             }

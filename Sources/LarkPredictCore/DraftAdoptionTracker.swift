@@ -80,6 +80,8 @@ public struct DraftAdoptionTracker: Equatable, Sendable {
         if !cleanChat.isEmpty && cleanChat != current.chatKey {
             return
         }
+        // An Enter from before the paste cannot have sent the pasted pill.
+        guard now >= current.pastedAt else { return }
         current.enterPressedAt = now
         pending = current
     }

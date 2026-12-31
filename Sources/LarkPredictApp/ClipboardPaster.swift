@@ -43,6 +43,8 @@ final class ClipboardPaster {
 
     /// Pastes `text` into Lark's message input box without losing Lark focus and restores the previous pasteboard after ~140ms.
     /// `sendEnterAfterPaste` is only enabled by explicit user configuration; Enter is posted solely after the post-paste draft guard matches.
+    /// `isTargetCurrent` is asked right before ⌘V and right before Return, because the user can switch chats in between;
+    /// `onPasted` only runs once ⌘V was really posted.
     /// When `preserveCaret` is `true` (used for Tab typing continuation), NEVER clicks inside the input box so the caret stays at the draft tail.
     func paste(
         text: String,
@@ -52,6 +54,8 @@ final class ClipboardPaster {
         sendEnterAfterPaste: Bool = false,
         preserveCaret: Bool = false,
         chatName: String = "",
+        isTargetCurrent: @escaping () -> Bool,
+        onPasted: (() -> Void)? = nil,
         onSendResult: ((Bool) -> Void)? = nil
     ) {
         guard !text.isEmpty else { return }
@@ -74,7 +78,15 @@ final class ClipboardPaster {
         let pasteDelay: TimeInterval = didFocus ? 0.01 : (preserveCaret ? 0.015 : 0.035)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + pasteDelay) { [weak self] in
+            guard isTargetCurrent() else {
+                AppLog.info("Adopt paste skipped: target_changed")
+                if NSPasteboard.general.changeCount == writtenChangeCount {
+                    snapshot.restore(to: NSPasteboard.general)
+                }
+                return
+            }
             self?.postCommandV()
+            onPasted?()
 
             if sendEnterAfterPaste {
                 self?.scheduleGuardedSend(
@@ -83,6 +95,7 @@ final class ClipboardPaster {
                     inputElement: inputElement,
                     chatName: chatName,
                     generation: self?.guardedSendGeneration ?? 0,
+                    isTargetCurrent: isTargetCurrent,
                     onSendResult: onSendResult
                 )
             }
@@ -103,6 +116,7 @@ final class ClipboardPaster {
         inputElement: AXUIElement?,
         chatName: String,
         generation: UInt64,
+        isTargetCurrent: @escaping () -> Bool,
         onSendResult: ((Bool) -> Void)?
     ) {
         guard let inputElement else {
@@ -136,6 +150,11 @@ final class ClipboardPaster {
                 switch AdoptPolicy.sendGuard(draftAfterPaste: draft, pastedText: pastedText) {
                 case .send:
                     self.invalidateGuardedSends()
+                    guard isTargetCurrent() else {
+                        AppLog.info("Adopt send skipped: target_changed")
+                        onSendResult?(false)
+                        return
+                    }
                     self.postReturnKey()
                     onSendResult?(true)
                 case .abort:

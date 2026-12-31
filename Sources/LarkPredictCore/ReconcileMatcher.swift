@@ -17,14 +17,25 @@ public enum ReconcileMatcher {
         return start <= end ? start...end : nil
     }
 
+    /// `lark-cli` prints `create_time` as `yyyy-MM-dd HH:mm`, so a minute-aligned timestamp only says
+    /// "some time within this minute".
+    static func latestPossibleTime(_ createdAt: TimeInterval) -> TimeInterval {
+        createdAt > 0 && createdAt.truncatingRemainder(dividingBy: 60) == 0 ? createdAt + 59.999 : createdAt
+    }
+
     // Include younger events from the same conversation so the 90s batch boundary cannot steal their replies.
     public static func match(events: [PendingReconciliationItem], messages: [ChatMessage], owner: OwnerProfile,
                              consumed: Set<String> = [], now: Date = Date()) -> [String: Result] {
-        let replies = messages.filter {
+        // Messages within one minute can share a timestamp, so ties keep the chronological order they were fetched in.
+        let ordered = messages.enumerated().sorted {
+            ($0.element.createdAt, $0.offset) < ($1.element.createdAt, $1.offset)
+        }.map(\.element)
+        let position = Dictionary(ordered.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        let replies = ordered.filter {
             owner.isSelf(senderId: $0.senderId, senderName: $0.senderName)
                 && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !$0.id.isEmpty
-        }.sorted { $0.createdAt < $1.createdAt }
+        }
         // A sticker can explain an abandoned pill, but must not displace a real text reply.
         let texts = replies.filter {
             ["text", "post"].contains($0.msgType.lowercased()) && !ReplyScopeClassifier.isNonTextPlaceholder($0.text)
@@ -38,20 +49,29 @@ public enum ReconcileMatcher {
         var claimed = consumed
         for item in prioritized {
             let incoming = messages.first { $0.id == item.lastIncomingMsgId }
-            if let range = window(item, incoming: incoming),
-               let reply = candidates.first(where: {
-                   let threadMatches: Bool
-                   if let replyTid = $0.threadId, !replyTid.isEmpty {
-                       threadMatches = (replyTid == item.threadId)
-                           || (item.threadId == nil && incoming?.threadId == replyTid)
-                   } else {
-                       threadMatches = true
-                   }
-                   return $0.id != item.lastIncomingMsgId && range.contains($0.createdAt)
-                       && item.shownAt.timeIntervalSince1970 <= $0.createdAt + 3
-                       && ($0.chatId.isEmpty || $0.chatId == item.chatId)
-                       && threadMatches
-               }) {
+            let incomingPosition = position[item.lastIncomingMsgId]
+            let range = window(item, incoming: incoming)
+            let eligible = candidates.filter { reply in
+                guard let range, reply.id != item.lastIncomingMsgId else { return false }
+                let threadMatches: Bool
+                if let replyTid = reply.threadId, !replyTid.isEmpty {
+                    threadMatches = (replyTid == item.threadId)
+                        || (item.threadId == nil && incoming?.threadId == replyTid)
+                } else {
+                    threadMatches = true
+                }
+                // Widen a minute-precision time only when the fetched order proves the reply came after the incoming message.
+                let followsIncoming = incomingPosition.map { (position[reply.id] ?? -1) > $0 } ?? false
+                let latest = followsIncoming ? latestPossibleTime(reply.createdAt) : reply.createdAt
+                return latest >= range.lowerBound && reply.createdAt <= range.upperBound
+                    && item.shownAt.timeIntervalSince1970 <= latest + 3
+                    && (reply.chatId.isEmpty || reply.chatId == item.chatId)
+                    && threadMatches
+            }
+            if let range, let first = eligible.first {
+                // Several replies in the minute of the click: only the text can tell which one was the pill.
+                let sameMinute = first.createdAt < range.lowerBound ? eligible.filter { $0.createdAt == first.createdAt } : []
+                let reply = sameMinute.first { $0.text == item.chosenText } ?? first
                 results[item.eventId] = claimed.insert(reply.id).inserted ? .matched(reply) : .superseded
             } else if item.chosenIndex != nil && !item.shiftUsed {
                 results[item.eventId] = awaitingSend(lastShownAt: item.lastShownAt, now: now) ? .pending : .selectedUnverified
