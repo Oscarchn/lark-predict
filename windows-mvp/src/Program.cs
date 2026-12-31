@@ -663,6 +663,69 @@ namespace LarkPredictWin
                 if (PredictionFlowGuard.DecideResume("fp1", true, "fp2", 5000) != ResumeDecision.None
                     || PredictionFlowGuard.DecideResume(null, true, "", 5000) != ResumeDecision.None)
                     throw new Exception("DecideResume must ignore another message");
+                string longAsk = "开头" + new string('中', 900) + "所以明天能上线吗？";
+                string clippedAsk = PromptText.ClipMiddle(longAsk, 600);
+                if (PromptText.ClipMiddle("短消息", 600) != "短消息"
+                    || !clippedAsk.StartsWith("开头", StringComparison.Ordinal) || !clippedAsk.EndsWith("所以明天能上线吗？", StringComparison.Ordinal)
+                    || clippedAsk.IndexOf("中间省略", StringComparison.Ordinal) < 0 || clippedAsk.Length > 620)
+                    throw new Exception("ClipMiddle must keep both ends of a long message");
+                for (int budget = 20; budget < 30; budget++)
+                {
+                    string emoji = PromptText.ClipMiddle("a" + string.Concat(Enumerable.Repeat("\U0001F600", 40)), budget);
+                    for (int i = 0; i < emoji.Length; i++)
+                    {
+                        if (char.IsHighSurrogate(emoji[i]) && i + 1 < emoji.Length && char.IsLowSurrogate(emoji[i + 1])) i++;
+                        else if (char.IsSurrogate(emoji[i])) throw new Exception("ClipMiddle must not split an emoji");
+                    }
+                }
+                if (PromptText.NowLine(new DateTimeOffset(2026, 12, 31, 9, 5, 0, TimeSpan.FromHours(8))) != "当前本地时间：2026-12-31 周四 09:05（UTC+08:00）"
+                    || !PromptText.NowLine(new DateTimeOffset(2027, 1, 3, 9, 5, 0, TimeSpan.FromHours(-3.5))).EndsWith("周日 09:05（UTC-03:30）", StringComparison.Ordinal))
+                    throw new Exception("NowLine must state the local date, weekday, time and offset");
+                var promptNow = new DateTimeOffset(new DateTime(2026, 6, 15, 14, 30, 0, DateTimeKind.Local));
+                Func<DateTime, double> unixOf = local => (local.ToUniversalTime() - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+                double sentToday = unixOf(new DateTime(2026, 6, 15, 14, 5, 0, DateTimeKind.Local));
+                if (PromptText.TimeLabel(sentToday, promptNow) != "14:05"
+                    || PromptText.TimeLabel(unixOf(new DateTime(2026, 6, 14, 18, 20, 0, DateTimeKind.Local)), promptNow) != "06-14 18:20"
+                    || PromptText.TimeLabel(unixOf(new DateTime(2025, 6, 14, 18, 20, 0, DateTimeKind.Local)), promptNow) != "2025-06-14 18:20")
+                    throw new Exception("TimeLabel must show the local send time");
+                if (PromptText.TimeLabel(0, promptNow) != "" || PromptText.TimeLabel(double.NaN, promptNow) != "" || PromptText.TimeLabel(sentToday + 10 * 86400, promptNow) != "")
+                    throw new Exception("TimeLabel must stay empty when the send time is unknown");
+                var promptSnap = new FeishuChatSnapshot
+                {
+                    ChatName = "测试群",
+                    Messages = new List<ParsedMessage>
+                    {
+                        new ParsedMessage { Sender = "我", IsSelf = true, Text = "我来处理", TimeLabel = "昨天 18:20" },
+                        new ParsedMessage { Sender = "李雷", Text = longAsk }
+                    }
+                };
+                var promptCli = new LarkCliResolvedContext
+                {
+                    ChatName = "测试群",
+                    Messages = new List<LarkCliMessage>
+                    {
+                        new LarkCliMessage { SenderName = "张三", IsSelf = true, Text = "我来处理", CreatedAtUnix = sentToday },
+                        new LarkCliMessage { SenderName = "李雷", Text = longAsk }
+                    }
+                };
+                foreach (bool viaCli in new[] { false, true })
+                {
+                    var cli = viaCli ? promptCli : null;
+                    string ownLine = viaCli ? "[我](14:05): 我来处理" : "[我](昨天 18:20): 我来处理";
+                    foreach (string prompt in new[]
+                    {
+                        LlmClient.BuildUserPrompt(promptSnap, cli, null, false, promptNow),
+                        LlmClient.BuildReactionUserPrompt(promptSnap, cli, "group", null, promptNow),
+                        LlmClient.BuildContinuationUserPrompt(promptSnap, cli, "草稿", promptNow)
+                    })
+                    {
+                        if (prompt.IndexOf("当前本地时间：2026-06-15 周一 14:30", StringComparison.Ordinal) < 0
+                            || prompt.IndexOf(ownLine, StringComparison.Ordinal) < 0
+                            || prompt.IndexOf("[李雷]: 开头", StringComparison.Ordinal) < 0
+                            || prompt.IndexOf("所以明天能上线吗？", StringComparison.Ordinal) < 0)
+                            throw new Exception("Prompt lost the local time, the own-message mark, or the end of the latest message");
+                    }
+                }
                 string realDataDir = AppPaths.OverrideDataDir;
                 string probeDataDir = Path.Combine(Path.GetTempPath(), "LarkPredictSelfTest-" + Guid.NewGuid().ToString("N"));
                 AppPaths.OverrideDataDir = probeDataDir;
@@ -722,7 +785,7 @@ namespace LarkPredictWin
 
                 string report = "SELF_TEST_OK version=" + AppMeta.Version
                     + " flavor=" + AppMeta.BuildFlavor.Replace(" ", "_")
-                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true nativeSwap=true postmanSprites6=true updateUi=true autoSendGuard=true flowGuard=true pasteTargetGuard=true pillResume=true clipboardPolicy=true uia=" + liveInfo;
+                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true nativeSwap=true postmanSprites6=true updateUi=true autoSendGuard=true flowGuard=true pasteTargetGuard=true pillResume=true clipboardPolicy=true promptContext=true uia=" + liveInfo;
                 File.WriteAllText(Path.Combine(AppPaths.DataDir, "self-test.txt"), report, System.Text.Encoding.UTF8);
                 AppLog.Info(report);
                 return 0;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
@@ -57,6 +58,40 @@ namespace LarkPredictWin
     /// Multi-provider BYOK LLM client supporting Google Gemini native API, OpenAI Chat Completions,
     /// automatic OpenAI Responses API fallback (/responses), and Strategy Expert offline diagnosis.
     /// </summary>
+    public static class PromptText
+    {
+        private const string OmittedMark = " …（中间省略）… ";
+        private static readonly DateTimeOffset UnixEpoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        /// <summary>Keeps both ends of a long message, with more room for the end, where the question usually is.</summary>
+        public static string ClipMiddle(string text, int maxChars)
+        {
+            string s = text ?? "";
+            if (s.Length <= maxChars) return s;
+            int head = maxChars * 2 / 5;
+            int tailStart = s.Length - (maxChars - head);
+            if (char.IsHighSurrogate(s[head - 1])) head--;
+            if (char.IsLowSurrogate(s[tailStart])) tailStart++;
+            return s.Substring(0, head) + OmittedMark + s.Substring(tailStart);
+        }
+
+        public static string NowLine(DateTimeOffset now)
+        {
+            string weekday = "日一二三四五六".Substring((int)now.DayOfWeek, 1);
+            string sign = now.Offset < TimeSpan.Zero ? "-" : "+";
+            return "当前本地时间：" + now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " 周" + weekday + " "
+                + now.ToString("HH:mm", CultureInfo.InvariantCulture) + "（UTC" + sign + now.Offset.Duration().ToString(@"hh\:mm", CultureInfo.InvariantCulture) + "）";
+        }
+
+        /// <summary>Local send time, or "" when the source gave none or an implausible one.</summary>
+        public static string TimeLabel(double unixSeconds, DateTimeOffset now)
+        {
+            if (!(unixSeconds >= 1e9) || unixSeconds > (now - UnixEpoch).TotalSeconds + 86400) return "";
+            DateTimeOffset sent = UnixEpoch.AddSeconds(unixSeconds).ToLocalTime();
+            string format = sent.Date == now.Date ? "HH:mm" : (sent.Year == now.Year ? "MM-dd HH:mm" : "yyyy-MM-dd HH:mm");
+            return sent.ToString(format, CultureInfo.InvariantCulture);
+        }
+    }
     public sealed class LlmClient
     {
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
@@ -125,7 +160,7 @@ namespace LarkPredictWin
         {
             var sw = Stopwatch.StartNew();
             string sysPrompt = BuildSystemPrompt(cfg, policy);
-            string userPrompt = BuildUserPrompt(snap, larkCtx, policy, screenshotJpeg != null && screenshotJpeg.Length > 0);
+            string userPrompt = BuildUserPrompt(snap, larkCtx, policy, screenshotJpeg != null && screenshotJpeg.Length > 0, DateTimeOffset.Now);
 
             bool usedVisual = screenshotJpeg != null && screenshotJpeg.Length > 0;
             string raw = null;
@@ -145,7 +180,7 @@ namespace LarkPredictWin
             if (retryTextOnly)
             {
                 usedVisual = false;
-                userPrompt = BuildUserPrompt(snap, larkCtx, policy, false);
+                userPrompt = BuildUserPrompt(snap, larkCtx, policy, false, DateTimeOffset.Now);
                 raw = await SendRawTextAsync(
                     cfg.ProviderKind, cfg.BaseUrl, cfg.Model, apiKey, cfg.ProxyUrl,
                     sysPrompt, userPrompt, null, false, false, 22, ct);
@@ -200,7 +235,7 @@ namespace LarkPredictWin
                 colleagueEmojis);
 
             string sysPrompt = BuildReactionSystemPrompt(policy, chatType, pool);
-            string userPrompt = BuildReactionUserPrompt(snap, larkCtx, chatType, lastReactions);
+            string userPrompt = BuildReactionUserPrompt(snap, larkCtx, chatType, lastReactions, DateTimeOffset.Now);
 
             string raw = await SendRawTextAsync(
                 cfg.ProviderKind, cfg.BaseUrl, model, apiKey, cfg.ProxyUrl,
@@ -233,7 +268,7 @@ namespace LarkPredictWin
             }
 
             string sysPrompt = BuildContinuationSystemPrompt(cfg);
-            string userPrompt = BuildContinuationUserPrompt(snap, larkCtx, cleanDraft);
+            string userPrompt = BuildContinuationUserPrompt(snap, larkCtx, cleanDraft, DateTimeOffset.Now);
 
             string raw = await SendRawTextAsync(
                 cfg.ProviderKind, cfg.BaseUrl, model, apiKey, cfg.ProxyUrl,
@@ -633,7 +668,41 @@ namespace LarkPredictWin
             return sb.ToString();
         }
 
-        private static string BuildUserPrompt(FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, EffectiveChatPolicy policy, bool hasVisual)
+        private const int LatestMessageChars = 600;
+
+        private static bool AppendMessages(StringBuilder sb, FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, int limit, int olderChars, DateTimeOffset now)
+        {
+            if (larkCtx != null && larkCtx.Messages != null && larkCtx.Messages.Count > 0)
+            {
+                int count = larkCtx.Messages.Count;
+                for (int i = Math.Max(0, count - limit); i < count; i++)
+                {
+                    var m = larkCtx.Messages[i];
+                    AppendMessage(sb, m.IsSelf, m.SenderName, PromptText.TimeLabel(m.CreatedAtUnix, now), m.Text, i == count - 1 ? LatestMessageChars : olderChars);
+                }
+                return true;
+            }
+            if (snap != null && snap.Messages != null && snap.Messages.Count > 0)
+            {
+                int count = snap.Messages.Count;
+                for (int i = Math.Max(0, count - limit); i < count; i++)
+                {
+                    var m = snap.Messages[i];
+                    AppendMessage(sb, m.IsSelf, m.Sender, m.TimeLabel, m.Text, i == count - 1 ? LatestMessageChars : olderChars);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private static void AppendMessage(StringBuilder sb, bool isSelf, string sender, string timeLabel, string text, int maxChars)
+        {
+            string who = isSelf ? "我" : (string.IsNullOrEmpty(sender) ? "对方" : sender);
+            string time = string.IsNullOrEmpty(timeLabel) ? "" : "(" + timeLabel + ")";
+            sb.AppendLine("[" + who + "]" + time + ": " + PromptText.ClipMiddle(text, maxChars));
+        }
+
+        internal static string BuildUserPrompt(FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, EffectiveChatPolicy policy, bool hasVisual, DateTimeOffset now)
         {
             int limit = policy != null ? Math.Max(4, Math.Min(20, policy.MaxContextMessages)) : 12;
             var sb = new StringBuilder();
@@ -644,32 +713,16 @@ namespace LarkPredictWin
                 ? "私聊"
                 : (larkCtx != null ? "群聊" : "");
             sb.AppendLine("当前会话：" + chatName + (chatTypeLabel.Length > 0 ? ("（" + chatTypeLabel + "）") : ""));
+            sb.AppendLine(PromptText.NowLine(now));
             if (hasVisual)
                 sb.AppendLine("（已附带当前飞书聊天区底部截图；注意飞书默认全员靠左同侧布局，请结合名字、气泡颜色和图片内容准确理解是谁说的以及说了什么。）");
             sb.AppendLine();
-            sb.AppendLine("近期可见对话（按时间从上到下；其中 [我] 是你本人发出的消息，其他名字是对方发出的消息）：");
+            sb.AppendLine("近期可见对话（按时间从上到下；其中 [我] 是你本人发出的消息，其他名字是对方发出的消息；名字后的圆括号是发送时间，没有标注就是未知，不要猜）：");
 
-            bool lastIsSelf = snap != null && snap.IsLastMessageFromSelf;
-            if (larkCtx != null && larkCtx.Messages != null && larkCtx.Messages.Count > 0)
-            {
-                lastIsSelf = larkCtx.IsLastMessageFromSelf;
-                foreach (var m in larkCtx.Messages.Skip(Math.Max(0, larkCtx.Messages.Count - limit)))
-                {
-                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.SenderName) ? "对方" : m.SenderName);
-                    string body = (m.Text ?? "").Length > 220 ? m.Text.Substring(0, 220) + "…" : (m.Text ?? "");
-                    sb.AppendLine("[" + who + "]: " + body);
-                }
-            }
-            else if (snap != null && snap.Messages != null && snap.Messages.Count > 0)
-            {
-                foreach (var m in snap.Messages.Skip(Math.Max(0, snap.Messages.Count - limit)))
-                {
-                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.Sender) ? "对方" : m.Sender);
-                    string body = m.Text.Length > 220 ? m.Text.Substring(0, 220) + "…" : m.Text;
-                    sb.AppendLine("[" + who + "]: " + body);
-                }
-            }
-            else
+            bool lastIsSelf = larkCtx != null && larkCtx.Messages != null && larkCtx.Messages.Count > 0
+                ? larkCtx.IsLastMessageFromSelf
+                : snap != null && snap.IsLastMessageFromSelf;
+            if (!AppendMessages(sb, snap, larkCtx, limit, 220, now))
             {
                 sb.AppendLine("（未读取到文字，请结合截图或会话名给出礼貌简短的切入回复）");
             }
@@ -722,34 +775,18 @@ namespace LarkPredictWin
             return sb.ToString();
         }
 
-        private static string BuildReactionUserPrompt(
-            FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, string chatType, List<MessageReactionSummary> lastReactions)
+        internal static string BuildReactionUserPrompt(
+            FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, string chatType, List<MessageReactionSummary> lastReactions, DateTimeOffset now)
         {
             var sb = new StringBuilder();
             string chatName = (larkCtx != null && !string.IsNullOrEmpty(larkCtx.ChatName))
                 ? larkCtx.ChatName
                 : (snap != null ? (snap.ChatName ?? "") : "");
             sb.AppendLine("会话：" + chatName + "（" + (FeishuReactionCatalog.IsCasualChatType(chatType) ? "私聊" : "群聊") + "）");
+            sb.AppendLine(PromptText.NowLine(now));
             sb.AppendLine("最近对话（仅取最后 6 条）：");
 
-            if (larkCtx != null && larkCtx.Messages != null && larkCtx.Messages.Count > 0)
-            {
-                foreach (var m in larkCtx.Messages.Skip(Math.Max(0, larkCtx.Messages.Count - 6)))
-                {
-                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.SenderName) ? "对方" : m.SenderName);
-                    string body = (m.Text ?? "").Length > 160 ? m.Text.Substring(0, 160) + "…" : (m.Text ?? "");
-                    sb.AppendLine("[" + who + "]: " + body);
-                }
-            }
-            else if (snap != null && snap.Messages != null && snap.Messages.Count > 0)
-            {
-                foreach (var m in snap.Messages.Skip(Math.Max(0, snap.Messages.Count - 6)))
-                {
-                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.Sender) ? "对方" : m.Sender);
-                    string body = m.Text.Length > 160 ? m.Text.Substring(0, 160) + "…" : m.Text;
-                    sb.AppendLine("[" + who + "]: " + body);
-                }
-            }
+            AppendMessages(sb, snap, larkCtx, 6, 160, now);
 
             if (lastReactions != null && lastReactions.Count > 0)
             {
@@ -777,32 +814,16 @@ namespace LarkPredictWin
             return sb.ToString();
         }
 
-        private static string BuildContinuationUserPrompt(FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, string draftText)
+        internal static string BuildContinuationUserPrompt(FeishuChatSnapshot snap, LarkCliResolvedContext larkCtx, string draftText, DateTimeOffset now)
         {
             var sb = new StringBuilder();
             string chatName = (larkCtx != null && !string.IsNullOrEmpty(larkCtx.ChatName))
                 ? larkCtx.ChatName
                 : (snap != null ? (snap.ChatName ?? "") : "");
             sb.AppendLine("会话：" + chatName);
+            sb.AppendLine(PromptText.NowLine(now));
             sb.AppendLine("最近 5 条对话：");
-            if (larkCtx != null && larkCtx.Messages != null && larkCtx.Messages.Count > 0)
-            {
-                foreach (var m in larkCtx.Messages.Skip(Math.Max(0, larkCtx.Messages.Count - 5)))
-                {
-                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.SenderName) ? "对方" : m.SenderName);
-                    string body = (m.Text ?? "").Length > 140 ? m.Text.Substring(0, 140) + "…" : (m.Text ?? "");
-                    sb.AppendLine("[" + who + "]: " + body);
-                }
-            }
-            else if (snap != null && snap.Messages != null && snap.Messages.Count > 0)
-            {
-                foreach (var m in snap.Messages.Skip(Math.Max(0, snap.Messages.Count - 5)))
-                {
-                    string who = m.IsSelf ? "我" : (string.IsNullOrEmpty(m.Sender) ? "对方" : m.Sender);
-                    string body = m.Text.Length > 140 ? m.Text.Substring(0, 140) + "…" : m.Text;
-                    sb.AppendLine("[" + who + "]: " + body);
-                }
-            }
+            AppendMessages(sb, snap, larkCtx, 5, 140, now);
             sb.AppendLine();
             sb.AppendLine("用户当前输入框已打完的草稿（请严格接着末尾续写，不要重复这部分）：");
             sb.AppendLine(draftText);
