@@ -21,6 +21,7 @@ final class LocalControlServer {
     var onOpenEvolutionCenter: (() -> Void)?
     var onRollbackPolicy: (() -> String?)?
     var onCheckUpdates: (() -> Void)?
+    var onRequestQuit: (() -> Void)?
 
     private let port: UInt16
     private var listenFD: Int32 = -1
@@ -198,6 +199,10 @@ final class LocalControlServer {
             DispatchQueue.main.async { [weak self] in self?.onCheckUpdates?() }
             code = "200 OK"
             bodyData = Data("{\"ok\":true}".utf8)
+        case ("POST", "/quit"):
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.onRequestQuit?() }
+            code = "200 OK"
+            bodyData = Data("{\"ok\":true,\"quitting\":true}".utf8)
         default:
             code = "404 Not Found"
             bodyData = Data("{\"error\":\"not_found\"}".utf8)

@@ -355,7 +355,7 @@ md_lines = md_header + [
     "",
     "### 安装包说明",
     f"- **Windows**：下载 `{win_name}` 解压后双击 `LarkPredict.exe` 即可（已安装老版本可直接通过应用内邮差小熊一键更新）。",
-    f"- **macOS**：下载 `{mac_name}` 解压后将 `LarkPredict.app` 拖入「应用程序」文件夹，或在终端运行源码升级命令。",
+    f"- **macOS**：下载 `{mac_name}` 解压后将 `LarkPredict.app` 拖入「应用程序」文件夹（已安装支持应用内更新的版本可直接通过邮差小熊一键下载替换并重启）。",
     ""
 ]
 (out_p / "release-notes.md").write_text("\n".join(md_lines), encoding="utf-8")

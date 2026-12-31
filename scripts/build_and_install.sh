@@ -135,7 +135,23 @@ fi
 
 echo "==> Installing to $INSTALL_APP"
 UID_NUM="$(id -u)"
+# Clean up any legacy LaunchAgent plists pointing to LarkPredict.app under a different label
+if [[ -d "$HOME/Library/LaunchAgents" ]]; then
+  for old_plist in "$HOME/Library/LaunchAgents"/*.plist; do
+    [[ -f "$old_plist" ]] || continue
+    [[ "$old_plist" == "$PLIST" ]] && continue
+    if grep -q 'LarkPredict.app/Contents/MacOS/LarkPredict' "$old_plist" 2>/dev/null; then
+      old_label="$(/usr/bin/plutil -extract Label raw -o - "$old_plist" 2>/dev/null || true)"
+      if [[ -n "$old_label" ]]; then
+        echo "==> Unloading obsolete LaunchAgent $old_label ($old_plist)"
+        launchctl bootout "gui/${UID_NUM}/$old_label" 2>/dev/null || true
+      fi
+      rm -f "$old_plist"
+    fi
+  done
+fi
 launchctl bootout "gui/${UID_NUM}/$BUNDLE_ID" 2>/dev/null || true
+curl -fsS -m 1 -X POST http://127.0.0.1:43912/quit >/dev/null 2>&1 || true
 pkill -x "$APP_NAME" 2>/dev/null || true
 sleep 0.5
 rm -rf "$INSTALL_APP"
@@ -559,6 +575,8 @@ cat > "$PLIST" <<LA_EOF
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key>
+  <true/>
+  <key>AbandonProcessGroup</key>
   <true/>
   <key>KeepAlive</key>
   <dict>

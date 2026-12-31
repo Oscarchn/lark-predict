@@ -375,26 +375,138 @@ if CommandLine.arguments.contains("--smoke-test-evolution") {
     exit(exitCode)
 }
 
-// Single-instance check: if another LarkPredict is already running, open its settings window and exit.
-let bundleId = Bundle.main.bundleIdentifier ?? "com.oscarchn.lark-predict"
-let currentPid = ProcessInfo.processInfo.processIdentifier
-let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
-    .filter { $0.processIdentifier != currentPid }
-
-if !others.isEmpty {
-    let notifName = CommandLine.arguments.contains("--open-model")
-        ? Notification.Name("com.oscarchn.lark-predict.OpenModelSettings")
-        : Notification.Name("com.oscarchn.lark-predict.OpenSettings")
-    DistributedNotificationCenter.default().postNotificationName(
-        notifName,
-        object: nil,
-        userInfo: nil,
-        deliverImmediately: true
+// Cross-bundle-ID, version-aware single-instance coordination:
+// - If a strictly older LarkPredict is running (even under a different path or legacy bundle ID),
+//   ask it to exit cleanly (exit 0 so launchd does not respawn) and let this newer version take over.
+// - If the same or a newer version is already running, open its settings window and exit cleanly.
+private func acquireSingleInstanceOrExit() -> SingleInstanceLock? {
+    let bundleId = Bundle.main.bundleIdentifier ?? "com.oscarchn.lark-predict"
+    let currentPid = ProcessInfo.processInfo.processIdentifier
+    let currentVersion = UpdateChecker.currentAppVersion()
+    let cfg = ConfigStore.load()
+    let lockInfo = InstanceLockInfo(
+        pid: currentPid,
+        version: currentVersion,
+        bundleId: bundleId,
+        bundlePath: Bundle.main.bundleURL.standardizedFileURL.path,
+        controlPort: cfg.controlPort
     )
-    exit(0)
+
+    let (initialLock, existingLockInfo) = SingleInstanceLock.tryAcquire(info: lockInfo)
+
+    let matchedApps = NSWorkspace.shared.runningApplications.filter { app in
+        app.processIdentifier != currentPid &&
+            SingleInstancePolicy.isMatchingLarkPredictApp(
+                bundleIdentifier: app.bundleIdentifier,
+                bundleURL: app.bundleURL,
+                executableURL: app.executableURL,
+                expectedBundleId: bundleId
+            )
+    }
+
+    var candidates: [RunningInstanceCandidate] = matchedApps.map { app in
+        RunningInstanceCandidate(
+            pid: app.processIdentifier,
+            version: SingleInstancePolicy.readBundleVersion(bundleURL: app.bundleURL),
+            bundleId: app.bundleIdentifier,
+            bundlePath: app.bundleURL?.path,
+            controlPort: nil
+        )
+    }
+    if let existingLockInfo, existingLockInfo.pid != currentPid {
+        candidates.append(
+            RunningInstanceCandidate(
+                pid: existingLockInfo.pid,
+                version: existingLockInfo.version,
+                bundleId: existingLockInfo.bundleId,
+                bundlePath: existingLockInfo.bundlePath,
+                controlPort: existingLockInfo.controlPort
+            )
+        )
+    }
+
+    let decision = SingleInstancePolicy.decide(
+        currentVersion: currentVersion,
+        currentPid: currentPid,
+        others: candidates
+    )
+
+    switch decision {
+    case .proceed:
+        if let initialLock {
+            return initialLock
+        }
+        // Brief retry if lock was just being released by an exiting process.
+        for _ in 0..<10 {
+            usleep(100_000)
+            let (retryLock, _) = SingleInstanceLock.tryAcquire(info: lockInfo)
+            if let retryLock { return retryLock }
+        }
+        return nil
+
+    case .activateExisting(let target):
+        initialLock?.release()
+        let openModel = CommandLine.arguments.contains("--open-model")
+        let controlPort = target.controlPort ?? cfg.controlPort
+        _ = SingleInstancePolicy.sendLocalControlPost(
+            port: controlPort,
+            path: openModel ? "/open/model" : "/open"
+        )
+        let notifName = openModel
+            ? Notification.Name("com.oscarchn.lark-predict.OpenModelSettings")
+            : Notification.Name("com.oscarchn.lark-predict.OpenSettings")
+        DistributedNotificationCenter.default().postNotificationName(
+            notifName,
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        exit(0)
+
+    case .takeOverOlder(let olderList):
+        initialLock?.release()
+        let summary = olderList.map { "\($0.pid):v\($0.version ?? "?")" }.joined(separator: ",")
+        AppLog.info("SingleInstance: v\(currentVersion) taking over from older instance(s): \(summary)")
+
+        // Ask older instance(s) to exit cleanly (exit code 0 avoids LaunchAgent KeepAlive respawn).
+        let portsToNotify = Set(olderList.compactMap(\.controlPort) + [cfg.controlPort])
+        for port in portsToNotify {
+            _ = SingleInstancePolicy.sendLocalControlPost(port: port, path: "/quit", timeoutMs: 600)
+        }
+        let olderPids = Set(olderList.map(\.pid))
+        for app in matchedApps where olderPids.contains(app.processIdentifier) {
+            _ = app.terminate()
+        }
+
+        // Wait up to 3.5s for graceful shutdown.
+        let deadline = Date().addingTimeInterval(3.5)
+        while Date() < deadline {
+            let anyAlive = olderPids.contains { pid in
+                Darwin.kill(pid, 0) == 0 || errno != ESRCH
+            }
+            if !anyAlive { break }
+            usleep(100_000)
+        }
+
+        // Force-terminate any wedged older instance so two versions never coexist.
+        for app in matchedApps where olderPids.contains(app.processIdentifier) && !app.isTerminated {
+            _ = app.forceTerminate()
+        }
+        for _ in 0..<15 {
+            let (acquired, _) = SingleInstanceLock.tryAcquire(info: lockInfo)
+            if let acquired {
+                return acquired
+            }
+            usleep(100_000)
+        }
+        return nil
+    }
 }
 
+let activeSingleInstanceLock = acquireSingleInstanceOrExit()
+
 MainActor.assumeIsolated {
+    _ = activeSingleInstanceLock
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate

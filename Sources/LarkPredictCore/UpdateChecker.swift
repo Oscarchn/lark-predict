@@ -132,7 +132,15 @@ public struct PlatformReleaseInfo: Codable, Equatable, Sendable {
         upgradeCommand = try c.decodeIfPresent(String.self, forKey: .upgradeCommand)
     }
 
-    /// Preferred page URL to open when user clicks "去下载新版本".
+    /// Preferred direct archive URL for in-app macOS update.
+    public var preferredDownloadURLString: String? {
+        if let d = downloadUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
+            return d
+        }
+        return nil
+    }
+
+    /// Preferred page URL to open as manual fallback ("去网页下载").
     public var preferredWebURLString: String? {
         if let r = releaseUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty {
             return r
@@ -141,6 +149,17 @@ public struct PlatformReleaseInfo: Codable, Equatable, Sendable {
             return d
         }
         return nil
+    }
+
+    /// True when the release manifest contains a valid HTTPS archive URL and 64-char SHA-256 for in-app update.
+    public func canAutoUpdate(allowLocalDev: Bool = false) -> Bool {
+        guard let dl = preferredDownloadURLString,
+              UpdateChecker.isAllowedReleaseURL(dl, allowLocalDev: allowLocalDev),
+              let sha = sha256,
+              UpdateChecker.isValidSHA256Hex(sha) else {
+            return false
+        }
+        return true
     }
 }
 
@@ -217,6 +236,17 @@ public enum UpdateChecker {
         return (defaultManifestURL, false)
     }
 
+    /// Strict 64-char lowercase/uppercase hex SHA-256 validator.
+    public static func isValidSHA256Hex(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 64 else { return false }
+        return trimmed.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 48 && scalar.value <= 57) // 0-9
+                || (scalar.value >= 65 && scalar.value <= 70) // A-F
+                || (scalar.value >= 97 && scalar.value <= 102) // a-f
+        }
+    }
+
     /// Strict HTTPS allowlist preventing arbitrary third-party redirects or HTTP downgrades.
     public static func isAllowedReleaseURL(_ raw: String, allowLocalDev: Bool = false) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -255,6 +285,11 @@ public enum UpdateChecker {
         }
         if remoteVer <= localVer {
             return .upToDate(current: currentVersion)
+        }
+        if let dlURL = info.preferredDownloadURLString {
+            guard isAllowedReleaseURL(dlURL, allowLocalDev: allowLocalDev) else {
+                return .failed("更新链接暂时不可用，请稍后再试。")
+            }
         }
         if let webURL = info.preferredWebURLString {
             guard isAllowedReleaseURL(webURL, allowLocalDev: allowLocalDev) else {

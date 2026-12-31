@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var isCheckingUpdates = false
     private var updateCheckTimer: Timer?
     private var deferredUpdateTask: Task<Void, Never>?
+    private var sigtermSource: DispatchSourceSignal?
     private let singleInstanceNotification = Notification.Name("com.oscarchn.lark-predict.OpenSettings")
     private let singleInstanceOpenModelNotification = Notification.Name("com.oscarchn.lark-predict.OpenModelSettings")
 
@@ -108,9 +109,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controlServer.onCheckUpdates = { [weak self] in
             self?.checkForUpdates(manual: true)
         }
+        controlServer.onRequestQuit = {
+            NSApp.terminate(nil)
+        }
 
         setupUpdatePanel()
         setupStatusItem()
+        installGracefulTermHandler()
+        Task.detached(priority: .utility) {
+            MacAppUpdater.cleanupPreviousArtifacts()
+        }
         coordinator.start()
         controlServer.start()
         scheduleBackgroundUpdateChecks()
@@ -146,12 +154,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
         updateCheckTimer?.invalidate()
         updateCheckTimer = nil
         deferredUpdateTask?.cancel()
         updatePanel.hideImmediately()
         controlServer.stop()
         coordinator.stop()
+    }
+
+    private func installGracefulTermHandler() {
+        signal(SIGTERM, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        src.setEventHandler {
+            NSApp.terminate(nil)
+        }
+        src.resume()
+        sigtermSource = src
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -274,7 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         if let upd = availableUpdate {
             let updItem = NSMenuItem(
-                title: "✨ 有新版本 v\(upd.version)（点击查看）",
+                title: "✨ 有新版本 v\(upd.version)（点击更新）",
                 action: #selector(presentAvailableUpdateAction),
                 keyEquivalent: ""
             )
@@ -486,7 +506,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Update Checking & Postman Bear Delivery
 
     private func setupUpdatePanel() {
-        updatePanel.onOpenDownload = { info in
+        updatePanel.onOpenWebFallback = { info in
             let resolved = UpdateChecker.manifestURL()
             if let raw = info.preferredWebURLString,
                UpdateChecker.isAllowedReleaseURL(raw, allowLocalDev: resolved.isLocalDevOverride),
@@ -494,11 +514,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 NSWorkspace.shared.open(url)
             }
         }
-        updatePanel.onCopyCommand = { info in
-            let cmd = (info.upgradeCommand?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                ?? UpdateChecker.defaultUpgradeCommand
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(cmd, forType: .string)
+        updatePanel.onRequestShutdownForSwap = {
+            NSApp.terminate(nil)
         }
         updatePanel.onSkipVersion = { [weak self] version in
             guard let self else { return }
@@ -539,10 +556,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             checkForUpdates(manual: true)
             return
         }
+        let resolved = UpdateChecker.manifestURL()
         updatePanel.present(
             info: info,
             currentVersion: UpdateChecker.currentAppVersion(),
             isImportant: availableUpdateIsImportant,
+            allowLocalDev: resolved.isLocalDevOverride,
             autoRetreatWhenIgnored: false
         )
     }
@@ -575,15 +594,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.coordinator.updateConfig { cfg in
                         cfg.lastNotifiedUpdateVersion = info.version
                     }
+                    let allowLocalDev = UpdateChecker.manifestURL().isLocalDevOverride
                     if manual {
                         self.updatePanel.present(
                             info: info,
                             currentVersion: currentVer,
                             isImportant: isImportant,
+                            allowLocalDev: allowLocalDev,
                             autoRetreatWhenIgnored: false
                         )
                     } else {
-                        self.presentProactivelyWhenTypingIdle(info: info, currentVersion: currentVer, isImportant: isImportant)
+                        self.presentProactivelyWhenTypingIdle(
+                            info: info,
+                            currentVersion: currentVer,
+                            isImportant: isImportant,
+                            allowLocalDev: allowLocalDev
+                        )
                     }
                 }
             case .upToDate, .paused:
@@ -609,7 +635,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func presentProactivelyWhenTypingIdle(info: PlatformReleaseInfo, currentVersion: String, isImportant: Bool) {
+    private func presentProactivelyWhenTypingIdle(
+        info: PlatformReleaseInfo,
+        currentVersion: String,
+        isImportant: Bool,
+        allowLocalDev: Bool
+    ) {
         deferredUpdateTask?.cancel()
         deferredUpdateTask = Task { @MainActor [weak self] in
             for _ in 0..<10 {
@@ -625,6 +656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 info: info,
                 currentVersion: currentVersion,
                 isImportant: isImportant,
+                allowLocalDev: allowLocalDev,
                 autoRetreatWhenIgnored: true
             )
         }

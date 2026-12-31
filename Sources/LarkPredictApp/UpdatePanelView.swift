@@ -67,11 +67,28 @@ enum PostmanStagePhase: Equatable {
     case leaving
 }
 
+enum UpdateInstallUIState: Equatable {
+    case idle
+    case updating(progress: Int, statusText: String, canCancel: Bool)
+    case failed(message: String, fallbackFolder: URL?)
+
+    var isUpdating: Bool {
+        if case .updating = self { return true }
+        return false
+    }
+
+    var isLockedForSwap: Bool {
+        if case .updating(_, _, let canCancel) = self { return !canCancel }
+        return false
+    }
+}
+
 @MainActor
 final class UpdatePanelViewModel: ObservableObject {
     @Published var releaseInfo: PlatformReleaseInfo?
     @Published var currentVersion: String = UpdateChecker.fallbackVersion
     @Published var isImportant: Bool = false
+    @Published var allowLocalDev: Bool = false
     @Published var phase: PostmanStagePhase = .offstage
     @Published var pose: PostmanBearPose = .peek
     @Published var bearOffsetX: CGFloat = 180
@@ -83,11 +100,10 @@ final class UpdatePanelViewModel: ObservableObject {
     @Published var midUnfolded: Bool = false
     @Published var botUnfolded: Bool = false
     @Published var showSparkle: Bool = false
-    @Published var copiedCommandFeedback: Bool = false
-    @Published var openedDownloadFeedback: Bool = false
+    @Published var installState: UpdateInstallUIState = .idle
 
-    var onOpenDownload: ((PlatformReleaseInfo) -> Void)?
-    var onCopyCommand: ((PlatformReleaseInfo) -> Void)?
+    var onOpenWebFallback: ((PlatformReleaseInfo) -> Void)?
+    var onRequestShutdownForSwap: (() -> Void)?
     var onSkipVersion: ((String) -> Void)?
     var onDismissLater: (() -> Void)?
     var onAnimationFinishedHide: (() -> Void)?
@@ -96,6 +112,7 @@ final class UpdatePanelViewModel: ObservableObject {
     private var walkBobTask: Task<Void, Never>?
     private var idleBobTask: Task<Void, Never>?
     private var autoRetreatTask: Task<Void, Never>?
+    private var updateTask: Task<Void, Never>?
     private var allowAutoRetreat: Bool = true
 
     func cancelTimers() {
@@ -107,6 +124,12 @@ final class UpdatePanelViewModel: ObservableObject {
         idleBobTask = nil
         autoRetreatTask?.cancel()
         autoRetreatTask = nil
+    }
+
+    func cancelAll() {
+        updateTask?.cancel()
+        updateTask = nil
+        cancelTimers()
     }
 
     private func schedule(after seconds: Double, _ work: @escaping @MainActor () -> Void) {
@@ -175,15 +198,16 @@ final class UpdatePanelViewModel: ObservableObject {
         info: PlatformReleaseInfo,
         currentVersion: String,
         isImportant: Bool,
+        allowLocalDev: Bool,
         autoRetreatWhenIgnored: Bool
     ) {
-        cancelTimers()
+        cancelAll()
         self.releaseInfo = info
         self.currentVersion = currentVersion
         self.isImportant = isImportant
+        self.allowLocalDev = allowLocalDev
         self.allowAutoRetreat = autoRetreatWhenIgnored
-        self.copiedCommandFeedback = false
-        self.openedDownloadFeedback = false
+        self.installState = .idle
 
         // Reset clean offstage state
         phase = .offstage
@@ -273,6 +297,7 @@ final class UpdatePanelViewModel: ObservableObject {
     }
 
     func toggleUnfold() {
+        guard !installState.isUpdating else { return }
         if phase == .offered {
             unfoldLetter()
         } else if phase == .unfolded {
@@ -336,9 +361,11 @@ final class UpdatePanelViewModel: ObservableObject {
     }
 
     func packAndLeave(notifyLater: Bool = false, skipVersion: String? = nil) {
+        guard !installState.isLockedForSwap else { return }
         guard phase != .offstage, phase != .packing, phase != .leaving else { return }
         let wasOpen = (phase == .unfolded)
-        cancelTimers()
+        cancelAll()
+        installState = .idle
         phase = .packing
 
         if let skipVersion {
@@ -397,10 +424,18 @@ final class UpdatePanelViewModel: ObservableObject {
         }
     }
 
-    func triggerOpenDownload() {
+    func startInAppUpdate() {
         guard let info = releaseInfo else { return }
-        openedDownloadFeedback = true
-        onOpenDownload?(info)
+        guard !installState.isUpdating else { return }
+
+        guard info.canAutoUpdate(allowLocalDev: allowLocalDev) else {
+            openWebFallback()
+            return
+        }
+
+        autoRetreatTask?.cancel()
+        installState = .updating(progress: 5, statusText: "正在下载新版本…", canCancel: true)
+
         withAnimation(.spring(response: 0.24, dampingFraction: 0.56)) {
             bearBounceY = -10
         }
@@ -409,15 +444,83 @@ final class UpdatePanelViewModel: ObservableObject {
                 self?.bearBounceY = 0
             }
         }
+
+        let curVer = currentVersion
+        let allowLocal = allowLocalDev
+
+        updateTask?.cancel()
+        updateTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let zipURL = try await MacAppUpdater.downloadAndVerifyZip(
+                    info: info,
+                    currentVersion: curVer,
+                    allowLocalDev: allowLocal,
+                    onProgress: { [weak self] pct, label in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.installState.isUpdating else { return }
+                            self.installState = .updating(progress: pct, statusText: label, canCancel: pct < 86)
+                        }
+                    }
+                )
+
+                try Task.checkCancellation()
+                self.installState = .updating(progress: 90, statusText: "正在解压并验证新版本…", canCancel: false)
+
+                let stageProgress: @Sendable (Int, String) -> Void = { [weak self] pct, label in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.installState = .updating(progress: pct, statusText: label, canCancel: false)
+                    }
+                }
+                let outcome = try await Task.detached(priority: .userInitiated) {
+                    try MacAppUpdater.stageAndLaunchUpdater(
+                        zipURL: zipURL,
+                        version: info.version,
+                        onProgress: stageProgress
+                    )
+                }.value
+
+                if outcome.launchedHotSwap {
+                    self.installState = .updating(progress: 100, statusText: outcome.friendlyMessage, canCancel: false)
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    self.onRequestShutdownForSwap?()
+                } else {
+                    let folderURL = outcome.fallbackFolderPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+                    self.installState = .failed(message: outcome.friendlyMessage, fallbackFolder: folderURL)
+                }
+            } catch is CancellationError {
+                self.installState = .idle
+            } catch {
+                if CancellationCheck.isCancelled(error) {
+                    self.installState = .idle
+                } else {
+                    let msg = (error as? LocalizedError)?.errorDescription ?? "更新过程中遇到一点问题，请再试一次。"
+                    self.installState = .failed(message: msg, fallbackFolder: nil)
+                }
+            }
+        }
     }
 
-    func triggerCopyCommand() {
-        guard let info = releaseInfo else { return }
-        onCopyCommand?(info)
-        copiedCommandFeedback = true
-        schedule(after: 2.8) { [weak self] in
-            self?.copiedCommandFeedback = false
+    func cancelDownload() {
+        guard case .updating(_, _, let canCancel) = installState, canCancel else { return }
+        updateTask?.cancel()
+        updateTask = nil
+        installState = .idle
+    }
+
+    func openFallbackFolder(_ folderURL: URL) {
+        let appURL = folderURL.appendingPathComponent("LarkPredict.app")
+        if FileManager.default.fileExists(atPath: appURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([appURL])
+        } else {
+            NSWorkspace.shared.open(folderURL)
         }
+    }
+
+    func openWebFallback() {
+        guard let info = releaseInfo else { return }
+        onOpenWebFallback?(info)
     }
 }
 
@@ -462,6 +565,10 @@ private struct PostmanUpdateStageView: View {
         isDark ? Color(red: 0.20, green: 0.84, blue: 0.29) : Color(red: 0.14, green: 0.54, blue: 0.24)
     }
 
+    private var dangerColor: Color {
+        isDark ? Color(red: 1.0, green: 0.41, blue: 0.38) : Color(red: 0.80, green: 0.16, blue: 0.16)
+    }
+
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Color.clear
@@ -469,9 +576,9 @@ private struct PostmanUpdateStageView: View {
             // Actor 2: 3-Panel Letter Z-Fold emerging beside Bear's outstretched paws
             if let info = vm.releaseInfo {
                 letterZFold(info: info)
-                    .frame(width: 348)
+                    .frame(width: 358)
                     .padding(.top, 56)
-                    .padding(.trailing, 154)
+                    .padding(.trailing, 156)
                     .scaleEffect(vm.letterInBag ? 0.26 : 1.0, anchor: .trailing)
                     .offset(x: vm.letterInBag ? 62 : 0, y: vm.letterInBag ? 10 : 0)
                     .rotationEffect(.degrees(vm.letterInBag ? 6 : 0))
@@ -489,7 +596,7 @@ private struct PostmanUpdateStageView: View {
                     vm.toggleUnfold()
                 }
         }
-        .frame(width: 526, height: 430, alignment: .topTrailing)
+        .frame(width: 536, height: 438, alignment: .topTrailing)
     }
 
     private var bearActorView: some View {
@@ -547,18 +654,20 @@ private struct PostmanUpdateStageView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(vm.isImportant ? "有重要新版本" : "LarkPredict 有新版本了")
+                        Text(vm.isImportant ? "有重要新版本" : "发现新版本")
                             .font(.system(size: 13.5, weight: .bold))
                             .foregroundStyle(inkPrimary)
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text("v\(info.version)")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(greenBadge)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(greenBadge.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    Text(isOpen ? "来自 LarkPredict 的更新短笺" : "点我拆开看看有什么变化")
+                    Text(isOpen ? "来自 LarkPredict 的更新短笺" : "LarkPredict 有新版 · 点我拆开")
                         .font(.system(size: 11.5))
                         .foregroundStyle(inkMuted)
                         .lineLimit(1)
@@ -566,29 +675,33 @@ private struct PostmanUpdateStageView: View {
 
                 Spacer(minLength: 4)
 
-                Button {
-                    vm.toggleUnfold()
-                } label: {
-                    Text(isOpen ? "收起 ▴" : "拆信看看 ▾")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isOpen ? inkPrimary : Color.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(isOpen ? sandBg : accentColor, in: Capsule())
+                if !vm.installState.isUpdating {
+                    Button {
+                        vm.toggleUnfold()
+                    } label: {
+                        Text(isOpen ? "收起 ▴" : "拆信看看 ▾")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(isOpen ? inkPrimary : Color.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(isOpen ? sandBg : accentColor, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
-                Button {
-                    vm.packAndLeave(notifyLater: true)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(inkMuted)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Circle())
+                if !vm.installState.isLockedForSwap {
+                    Button {
+                        vm.packAndLeave(notifyLater: true)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(inkMuted)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("稍后再说")
                 }
-                .buttonStyle(.plain)
-                .help("稍后再说")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -624,34 +737,82 @@ private struct PostmanUpdateStageView: View {
                 vm.toggleUnfold()
             }
 
-            // Segment 2: Middle Z-Fold Flap (Plain-Chinese Release Notes)
+            // Segment 2: Middle Z-Fold Flap (Release Notes / Progress / Error)
             if vm.midUnfolded || vm.phase == .unfolded || vm.phase == .packing {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("这次更新了什么")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(inkSecondary)
-                        Spacer()
-                        Text("当前 v\(vm.currentVersion) → 新版 v\(info.version)")
-                            .font(.system(size: 11))
-                            .foregroundStyle(inkMuted)
-                    }
+                    switch vm.installState {
+                    case .idle:
+                        HStack {
+                            Text("这次更新了什么")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(inkSecondary)
+                            Spacer()
+                            let sizeText: String = {
+                                guard let bytes = info.sizeBytes, bytes > 0 else { return "" }
+                                let mb = max(0.1, Double(bytes) / (1024.0 * 1024.0))
+                                return String(format: " · 约 %.1f MB", mb)
+                            }()
+                            Text("当前 v\(vm.currentVersion) → 新版 v\(info.version)\(sizeText)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(inkMuted)
+                        }
 
-                    let displayNotes = info.notes.isEmpty
-                        ? ["优化了整体使用体验和稳定性"]
-                        : Array(info.notes.prefix(4))
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(Array(displayNotes.enumerated()), id: \.offset) { _, line in
-                            HStack(alignment: .top, spacing: 6) {
-                                Text("•")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(inkMuted)
-                                Text(line)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(inkPrimary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                        let displayNotes = info.notes.isEmpty
+                            ? ["优化了整体使用体验和稳定性"]
+                            : Array(info.notes.prefix(4))
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(Array(displayNotes.enumerated()), id: \.offset) { _, line in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text("•")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(inkMuted)
+                                    Text(line)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(inkPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
+
+                    case .updating(let progress, let statusText, _):
+                        HStack {
+                            Text(statusText)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(inkPrimary)
+                            Spacer()
+                            Text("\(max(0, min(100, progress)))%")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(greenBadge)
+                        }
+
+                        GeometryReader { geo in
+                            let clamped = CGFloat(max(0, min(100, progress))) / 100.0
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(sandBg)
+                                    .frame(height: 8)
+                                Capsule()
+                                    .fill(greenBadge)
+                                    .frame(width: max(8, geo.size.width * clamped), height: 8)
+                                    .animation(.easeOut(duration: 0.2), value: progress)
+                            }
+                        }
+                        .frame(height: 8)
+                        .padding(.vertical, 2)
+
+                        Text("完成后会自动重新打开，原有设置、白名单和历史习惯都会完整保留。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                    case .failed(let message, _):
+                        Text("更新遇到一点问题")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(dangerColor)
+                        Text(message)
+                            .font(.system(size: 12))
+                            .foregroundStyle(inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -693,69 +854,143 @@ private struct PostmanUpdateStageView: View {
             // Segment 3: Bottom Z-Fold Flap (Reassurance + Clean Action Buttons)
             if vm.botUnfolded || vm.phase == .unfolded || vm.phase == .packing {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Text(vm.openedDownloadFeedback
-                             ? "已为你打开下载页面，下载后拖进应用程序即可"
-                             : "更新后原有设置和白名单都会保留")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(inkSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Button {
-                            vm.triggerCopyCommand()
-                        } label: {
-                            Text(vm.copiedCommandFeedback ? "已复制 ✓" : "复制更新命令")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(vm.copiedCommandFeedback ? greenBadge : accentColor)
+                    if case .idle = vm.installState {
+                        HStack(spacing: 8) {
+                            Text("更新后，你的设置、白名单和历史习惯都会完整保留。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(sandBg, in: RoundedRectangle(cornerRadius: 8))
+
+                        Divider().overlay(hairlineStroke)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(sandBg, in: RoundedRectangle(cornerRadius: 8))
 
-                    Divider().overlay(hairlineStroke)
+                    switch vm.installState {
+                    case .idle:
+                        HStack(spacing: 8) {
+                            if !vm.isImportant {
+                                Button {
+                                    vm.packAndLeave(skipVersion: info.version)
+                                } label: {
+                                    Text("跳过这个版本")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(inkMuted)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 5)
+                                }
+                                .buttonStyle(.plain)
+                            }
 
-                    HStack(spacing: 8) {
-                        if !vm.isImportant {
+                            Spacer()
+
                             Button {
-                                vm.packAndLeave(skipVersion: info.version)
+                                vm.packAndLeave(notifyLater: true)
                             } label: {
-                                Text("跳过这个版本")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(inkMuted)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 5)
+                                Text("稍后再说")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(inkPrimary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(paperBg, in: RoundedRectangle(cornerRadius: 7))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderStroke, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                vm.startInAppUpdate()
+                            } label: {
+                                Text(info.canAutoUpdate(allowLocalDev: vm.allowLocalDev) ? "立即更新" : "去网页下载")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(Color.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 6)
+                                    .background(accentColor, in: RoundedRectangle(cornerRadius: 7))
                             }
                             .buttonStyle(.plain)
                         }
 
-                        Spacer()
-
-                        Button {
-                            vm.packAndLeave(notifyLater: true)
-                        } label: {
-                            Text("稍后再说")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(inkPrimary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(paperBg, in: RoundedRectangle(cornerRadius: 7))
-                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderStroke, lineWidth: 1))
+                    case .updating(_, _, let canCancel):
+                        HStack(spacing: 8) {
+                            Text(canCancel ? "正在自动下载，请稍候…" : "正在替换旧版本，马上重启…")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(inkMuted)
+                            Spacer()
+                            if canCancel {
+                                Button {
+                                    vm.cancelDownload()
+                                } label: {
+                                    Text("取消")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(inkPrimary)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 5)
+                                        .background(paperBg, in: RoundedRectangle(cornerRadius: 7))
+                                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderStroke, lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .buttonStyle(.plain)
 
-                        Button {
-                            vm.triggerOpenDownload()
-                        } label: {
-                            Text("去下载新版本")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 6)
-                                .background(accentColor, in: RoundedRectangle(cornerRadius: 7))
+                    case .failed(_, let fallbackFolder):
+                        HStack(spacing: 8) {
+                            if fallbackFolder == nil, info.preferredWebURLString != nil {
+                                Button {
+                                    vm.openWebFallback()
+                                } label: {
+                                    Text("去网页下载")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(inkMuted)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 5)
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                vm.packAndLeave(notifyLater: true)
+                            } label: {
+                                Text("稍后再说")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(inkPrimary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(paperBg, in: RoundedRectangle(cornerRadius: 7))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(borderStroke, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+
+                            if let fallbackFolder {
+                                Button {
+                                    vm.openFallbackFolder(fallbackFolder)
+                                } label: {
+                                    Text("打开新版文件夹")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(Color.white)
+                                        .padding(.horizontal, 13)
+                                        .padding(.vertical, 6)
+                                        .background(accentColor, in: RoundedRectangle(cornerRadius: 7))
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Button {
+                                    vm.startInAppUpdate()
+                                } label: {
+                                    Text("再试一次")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(Color.white)
+                                        .padding(.horizontal, 13)
+                                        .padding(.vertical, 6)
+                                        .background(accentColor, in: RoundedRectangle(cornerRadius: 7))
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -805,11 +1040,11 @@ private struct PostmanUpdateStageView: View {
 
 @MainActor
 final class UpdatePanelController {
-    var onOpenDownload: ((PlatformReleaseInfo) -> Void)? {
-        didSet { viewModel.onOpenDownload = onOpenDownload }
+    var onOpenWebFallback: ((PlatformReleaseInfo) -> Void)? {
+        didSet { viewModel.onOpenWebFallback = onOpenWebFallback }
     }
-    var onCopyCommand: ((PlatformReleaseInfo) -> Void)? {
-        didSet { viewModel.onCopyCommand = onCopyCommand }
+    var onRequestShutdownForSwap: (() -> Void)? {
+        didSet { viewModel.onRequestShutdownForSwap = onRequestShutdownForSwap }
     }
     var onSkipVersion: ((String) -> Void)? {
         didSet { viewModel.onSkipVersion = onSkipVersion }
@@ -834,6 +1069,7 @@ final class UpdatePanelController {
         info: PlatformReleaseInfo,
         currentVersion: String,
         isImportant: Bool,
+        allowLocalDev: Bool = false,
         autoRetreatWhenIgnored: Bool
     ) {
         ensurePanel()
@@ -843,20 +1079,21 @@ final class UpdatePanelController {
             info: info,
             currentVersion: currentVersion,
             isImportant: isImportant,
+            allowLocalDev: allowLocalDev,
             autoRetreatWhenIgnored: autoRetreatWhenIgnored
         )
     }
 
     func hideImmediately() {
-        viewModel.cancelTimers()
+        viewModel.cancelAll()
         viewModel.phase = .offstage
         panel?.orderOut(nil)
     }
 
     private func ensurePanel() {
         if panel != nil { return }
-        let stageWidth: CGFloat = 526
-        let stageHeight: CGFloat = 430
+        let stageWidth: CGFloat = 536
+        let stageHeight: CGFloat = 438
         let p = NonActivatingUpdatePanel(
             contentRect: NSRect(x: 0, y: 0, width: stageWidth, height: stageHeight),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -884,8 +1121,8 @@ final class UpdatePanelController {
         let mouseLoc = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) }) ?? NSScreen.main ?? NSScreen.screens.first
         guard let visible = screen?.visibleFrame else { return }
-        let width: CGFloat = 526
-        let height: CGFloat = 430
+        let width: CGFloat = 536
+        let height: CGFloat = 438
         let x = visible.maxX - width
         let y = visible.maxY - height - 4
         panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
