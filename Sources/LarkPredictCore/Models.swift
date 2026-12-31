@@ -268,6 +268,11 @@ public struct OwnerProfile: Codable, Equatable, Sendable {
         self.ownerContext = ownerContext
     }
 
+    /// Without an id or a name, none of the user's own messages can be recognised.
+    public var isIdentified: Bool {
+        !([selfId, selfName] + selfAliases).allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
     public func isSelf(senderId: String, senderName: String) -> Bool {
         let trimmedId = senderId.trimmingCharacters(in: .whitespacesAndNewlines)
         if !selfId.isEmpty && !trimmedId.isEmpty && trimmedId == selfId {

@@ -137,6 +137,7 @@ final class PredictionCoordinator {
     )?
     private var reactionFeedbackTask: Task<Void, Never>?
     private var reconcileLoopTask: Task<Void, Never>?
+    private var reconcileRetry = ReconcileRetryPolicy()
 
     init(config: LarkPredictConfig = ConfigStore.load(), policyStore: PolicyStore = PolicyStore(),
          telemetryStore: TelemetryStore = TelemetryStore()) {
@@ -2383,132 +2384,38 @@ final class PredictionCoordinator {
     func reconcilePendingNow() async {
         let now = Date()
         let allPending = telemetryStore.fetchPendingReconciliation(olderThanSeconds: 0, now: now, limit: 2000)
-        let pending = allPending.filter { now.timeIntervalSince($0.lastShownAt) >= 90 }.prefix(15)
+        let pending = reconcileRetry.due(allPending, now: now)
         guard !pending.isEmpty else { return }
 
         let owner = await contextProvider.currentOwnerProfile()
         let apiKey: String? = (config.decisionSemanticGradingEnabled && !config.mockMode)
             ? (try? keychain.loadSecret(service: config.keychainService, account: config.keychainAccount))
             : nil
-        var fetchedByChat: [String: [ChatMessage]] = [:]
-        var matches: [String: ReconcileMatcher.Result] = [:]
-        var consumed = telemetryStore.matchedSentMessageIds()
-        var fetchedReactionsByMsg: [String: [MessageReactionRecord]] = [:]
+        let session = ReconcileSession(provider: contextProvider, owner: owner, pending: allPending,
+                                       consumed: telemetryStore.matchedSentMessageIds(), now: now)
+        var unknownCount = 0
 
         for item in pending {
-            let fetchKey = "\(item.chatId)|\(item.threadId ?? "")"
-            let messages: [ChatMessage]
-            if let cachedMsgs = fetchedByChat[fetchKey] {
-                messages = cachedMsgs
-            } else {
-                let liveMsgs = await contextProvider.fetchRecentMessagesDirect(
-                    chatId: item.chatId,
-                    threadId: item.threadId,
-                    limit: 50
-                )
-                fetchedByChat[fetchKey] = liveMsgs
-                messages = liveMsgs
-                let group = allPending.filter { $0.chatId == item.chatId && $0.threadId == item.threadId }
-                let groupMatches = ReconcileMatcher.match(
-                    events: group,
-                    messages: messages,
-                    owner: owner,
-                    consumed: consumed,
-                    now: now
-                )
-                for (_, res) in groupMatches {
-                    if case .matched(let reply) = res {
-                        consumed.insert(reply.id)
-                    }
-                }
-                matches.merge(groupMatches) { _, new in new }
-            }
-
-            let incomingMsg = messages.first(where: { $0.id == item.lastIncomingMsgId })
-            // ER-2026-03 Part 2: Main-chat event whose incoming message spawned a thread (`incomingMsg.threadId`) ->
-            // check inside that thread if the user replied via "Reply in Thread" instead of the main timeline.
-            if item.threadId == nil,
-               let spawnedTid = incomingMsg?.threadId?.trimmingCharacters(in: .whitespacesAndNewlines),
-               spawnedTid.hasPrefix("omt_") || spawnedTid.hasPrefix("om_") {
-                let currentResult = matches[item.eventId]
-                let needsThreadCheck: Bool
-                switch currentResult {
-                case .matched, .superseded:
-                    needsThreadCheck = false
-                case .pending, .selectedUnverified, .unmatched, nil:
-                    needsThreadCheck = true
-                }
-                if needsThreadCheck {
-                    let threadKey = "\(item.chatId)|\(spawnedTid)"
-                    let threadMsgs: [ChatMessage]
-                    if let cachedThread = fetchedByChat[threadKey] {
-                        threadMsgs = cachedThread
-                    } else {
-                        let liveThread = await contextProvider.fetchRecentMessagesDirect(
-                            chatId: item.chatId,
-                            threadId: spawnedTid,
-                            limit: 20
-                        )
-                        fetchedByChat[threadKey] = liveThread
-                        threadMsgs = liveThread
-                    }
-                    if !threadMsgs.isEmpty {
-                        var combined = threadMsgs
-                        if let incomingMsg, !combined.contains(where: { $0.id == incomingMsg.id }) {
-                            combined.insert(incomingMsg, at: 0)
-                        }
-                        let threadMatches = ReconcileMatcher.match(
-                            events: [item],
-                            messages: combined,
-                            owner: owner,
-                            consumed: consumed,
-                            now: now
-                        )
-                        if case .matched(let threadReply) = threadMatches[item.eventId] {
-                            consumed.insert(threadReply.id)
-                            matches[item.eventId] = .matched(threadReply)
-                            AppLog.info("Reconciled main-chat event via spawned thread eventId=\(item.eventId) threadId=\(spawnedTid)")
-                        }
-                    }
-                }
-            }
-
             let ownerSent: ChatMessage?
-            switch matches[item.eventId] {
-            case .matched(let reply):
-                ownerSent = reply
-                self.quietTracker.reset(item.chatId)
-            case .pending, nil: continue
+            let incomingMsg: ChatMessage?
+            let actualUserReactions: [String]
+            let verdict = await session.check(item)
+            if case .unknown = verdict { unknownCount += 1 } else { reconcileRetry.noteChecked(item) }
+            switch verdict {
+            case .settled(let reply, let incoming, let reactions):
+                (ownerSent, incomingMsg, actualUserReactions) = (reply, incoming, reactions)
+                if reply != nil { self.quietTracker.reset(item.chatId) }
             case .superseded:
                 telemetryStore.markReconciled(eventId: item.eventId, actualSentText: nil, superseded: true, expected: item)
                 continue
-            case .selectedUnverified, .unmatched: ownerSent = nil
-            }
-            let window = ReconcileMatcher.window(item, incoming: incomingMsg)
-
-            var actualUserReactions: [String] = []
-            if item.lastIncomingMsgId.hasPrefix("om_") {
-                let records: [MessageReactionRecord]
-                if let cached = fetchedReactionsByMsg[item.lastIncomingMsgId] {
-                    records = cached
-                } else {
-                    let live = await contextProvider.fetchMessageReactionsDirect(messageId: item.lastIncomingMsgId)
-                    fetchedReactionsByMsg[item.lastIncomingMsgId] = live
-                    records = live
+            case .waiting: continue
+            case .unknown(let retryKey):
+                if ReconcileRetryPolicy.shouldGiveUp(item, now: now) {
+                    telemetryStore.markReconciled(eventId: item.eventId, actualSentText: nil, unverifiable: true, expected: item)
+                } else if let retryKey {
+                    reconcileRetry.noteFailure(retryKey, now: now)
                 }
-                let selfId = owner.selfId.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !selfId.isEmpty {
-                    actualUserReactions = records
-                        .filter { rec in
-                            rec.operatorId == selfId &&
-                            (rec.actionTime == 0 || (window.map { rec.actionTime >= $0.lowerBound - 2 && rec.actionTime <= $0.upperBound } ?? false))
-                        }
-                        .compactMap { rec in
-                            let trimmed = rec.emojiType.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !trimmed.isEmpty else { return nil }
-                            return FeishuReactionCatalog.normalize(trimmed) ?? trimmed
-                        }
-                }
+                continue
             }
 
             var semanticGrade: SemanticGradeResult? = nil
@@ -2549,6 +2456,9 @@ final class PredictionCoordinator {
             )
         }
 
+        if unknownCount > 0 {
+            AppLog.info("Reconcile could not check \(unknownCount) of \(pending.count) events")
+        }
         refreshEvolutionState()
         notifyStateChanged()
     }

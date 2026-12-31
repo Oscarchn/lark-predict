@@ -315,39 +315,39 @@ public actor ContextProvider {
     }
 
     /// Direct message fetch used for 90s ground-truth telemetry reconciliation (supports both chats and Feishu threads).
-    /// Always skips reaction hydration (`includeReactions: false`) because per-message reactions on the incoming message
-    /// are queried separately via `fetchMessageReactionsDirect`.
+    /// Throws when the messages could not be read, so callers never mistake that for a chat without a reply.
+    /// Always skips reaction hydration because per-message reactions are queried separately via `fetchMessageReactionsDirect`.
     public func fetchRecentMessagesDirect(
         chatId: String,
         threadId: String? = nil,
-        limit: Int = 12
-    ) async -> [ChatMessage] {
+        limit: Int = 12,
+        before: Date? = nil
+    ) async throws -> ChatMessagePage {
         if let cleanThread = threadId?.trimmingCharacters(in: .whitespacesAndNewlines),
            cleanThread.hasPrefix("omt_") || cleanThread.hasPrefix("om_") {
-            return (try? await larkCLI.fetchThreadMessages(
+            return try await larkCLI.fetchThreadMessagePage(
                 threadId: cleanThread,
                 limit: limit,
                 ownerSelfId: ownerProfile.selfId,
                 includeReactions: false
-            )) ?? []
+            )
         }
-        guard !chatId.isEmpty,
-              !chatId.hasPrefix("ax:"),
-              !chatId.hasPrefix("name:"),
-              !chatId.hasPrefix("thread:") else {
-            return []
+        guard ReconcileSession.isRealChatId(chatId) else {
+            throw LarkCLIError.apiError("chat id unresolved")
         }
-        let sql = sqliteReader.fetchRecentMessages(chatId: chatId, limit: limit)
-        let now = Date().timeIntervalSince1970
-        if !sql.messages.isEmpty && (now - sql.latestTimestamp <= 30.0) {
-            return sql.messages
+        if before == nil {
+            let sql = sqliteReader.fetchRecentMessages(chatId: chatId, limit: limit)
+            if !sql.messages.isEmpty && (Date().timeIntervalSince1970 - sql.latestTimestamp <= 30.0) {
+                return ChatMessagePage(messages: sql.messages, hasMore: sql.messages.count >= limit)
+            }
         }
-        return (try? await larkCLI.fetchChatMessages(
+        return try await larkCLI.fetchChatMessagePage(
             chatId: chatId,
             limit: limit,
+            before: before,
             ownerSelfId: ownerProfile.selfId,
             includeReactions: false
-        )) ?? sql.messages
+        )
     }
 
     public func addReaction(messageId: String, emojiType: String) async throws -> String {
@@ -358,9 +358,9 @@ public actor ContextProvider {
         try await larkCLI.deleteMessageReaction(messageId: messageId, reactionId: reactionId)
     }
 
-    public func fetchMessageReactionsDirect(messageId: String) async -> [MessageReactionRecord] {
+    public func fetchMessageReactionsDirect(messageId: String) async throws -> [MessageReactionRecord] {
         guard messageId.hasPrefix("om_") else { return [] }
-        return (try? await larkCLI.listMessageReactions(messageId: messageId)) ?? []
+        return try await larkCLI.listMessageReactions(messageId: messageId)
     }
 
     public func sendOwnerDigest(markdown: String, idempotencyKey: String) async throws {
@@ -850,7 +850,7 @@ public actor ContextProvider {
         return false
     }
 
-    private func resolveChatId(chatName: String, forceRefresh: Bool = false) async -> String? {
+    func resolveChatId(chatName: String, forceRefresh: Bool = false) async -> String? {
         if let cached = chatIdCache[chatName] {
             if !(cached.chatType == "p2p" && Self.looksLikeMultiPersonGroupName(chatName)) {
                 return cached.chatId

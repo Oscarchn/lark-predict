@@ -44,7 +44,7 @@ public struct VersionScore: Codable, Equatable, Sendable, Identifiable {
 
         mutating func add(outcome: ReplyOutcome, model: String, shownAt: Date) {
             date = min(date ?? shownAt, shownAt)
-            guard outcome != .superseded else { return }
+            guard outcome != .superseded, outcome != .unverifiable else { return }
             models[model, default: 0] += 1
             guard outcome.isReconciled else { return }
             impressions += 1
