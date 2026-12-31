@@ -100,6 +100,15 @@ final class PredictionCoordinator {
     /// The draft and conversation `currentContinuation` continues.
     private var continuationOrigin: (epoch: UInt64, draft: String) = (0, "")
     private var activeShownEventId: String?
+    private struct ShownPills {
+        let displayState: OverlayDisplayState
+        let suggestions: [ReplySuggestion]
+        let reactions: [ReactionSuggestion]
+        let reactionTargetMessageId: String
+        let eventId: String?
+        let impression: (key: ImpressionGate.Key, chatId: String, policy: EffectiveChatPolicy)?
+    }
+    private var parkedPills: ParkedPills<ShownPills>?
     private var pendingUndoReaction: (eventId: String?, messageId: String, reactionId: String, emojiType: String)?
     private var lastPredictionAtByChat: [String: Date] = [:]
     private var lastLatencyMs: Int?
@@ -283,7 +292,7 @@ final class PredictionCoordinator {
     }
 
     func stop() {
-        debounceTask?.cancel()
+        cancelDebounce()
         predictionTask?.cancel()
         fastReactionTask?.cancel()
         fastReactionTask = nil
@@ -807,14 +816,22 @@ final class PredictionCoordinator {
 
         // If user has typed an unsent draft, switch to typing continuation mode (only if chat is allowed!)
         if !snapshot.draftText.isEmpty {
+            if snapshot.conversationKey == activeChatNameForTrigger {
+                parkPills(for: snapshot)
+            } else if !snapshot.conversationKey.isEmpty {
+                // Coming back to the previous chat must count as a switch, or its pills would stay hidden.
+                activeChatNameForTrigger = ""
+                parkedPills = nil
+            }
             activeImpression = nil
             activeShownEventId = nil
             predictionTask?.cancel()
+            predictionTask = nil
             fastReactionTask?.cancel()
             fastReactionTask = nil
             dualTrackState = DualTrackOverlayState()
             fastReactionContext = nil
-            debounceTask?.cancel()
+            cancelDebounce()
             currentSuggestions = []
             let epoch = conversation.epoch
             if currentContinuation != nil && continuationOrigin != (epoch, snapshot.draftText) {
@@ -911,6 +928,7 @@ final class PredictionCoordinator {
             lastThreadVisibleMessages = []
         }
         if isChatSwitch {
+            parkedPills = nil
             selfMessageGate.noteChatEntered(activeTriggerKey)
             activeChatNameForTrigger = activeTriggerKey
             activeTriggerWasThread = snapshot.isThread
@@ -925,7 +943,7 @@ final class PredictionCoordinator {
             fastReactionTask = nil
             dualTrackState = DualTrackOverlayState()
             fastReactionContext = nil
-            debounceTask?.cancel()
+            cancelDebounce()
             reactionFeedbackTask?.cancel()
             reactionFeedbackTask = nil
             pendingUndoReaction = nil
@@ -943,7 +961,11 @@ final class PredictionCoordinator {
             return
         }
 
-        guard snapshot.contentFingerprint != lastTriggeredFingerprint else { return }
+        guard snapshot.contentFingerprint != lastTriggeredFingerprint else {
+            returnParkedPills()
+            return
+        }
+        parkedPills = nil
 
         if recentSelfSendGuard.matchesJustSentTail(
             chatKey: activeTriggerKey,
@@ -976,11 +998,62 @@ final class PredictionCoordinator {
             isPredictionInFlight: predictionTask != nil
         )
         let debounceNs = UInt64(max(0, debounceMs)) * 1_000_000
-        debounceTask?.cancel()
+        cancelDebounce()
         debounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: debounceNs)
             guard !Task.isCancelled, let self else { return }
+            self.debounceTask = nil
             self.triggerPrediction(for: snapshot, manual: false, forceRefresh: false, isChatSwitch: false)
+        }
+    }
+
+    private func cancelDebounce() {
+        debounceTask?.cancel()
+        debounceTask = nil
+    }
+
+    private func parkPills(for snapshot: AXChatSnapshot) {
+        if predictionTask != nil || debounceTask != nil {
+            // Any pills still on screen may answer an older message, so predict again instead of keeping them.
+            parkedPills = ParkedPills(.unfinished, epoch: conversation.epoch, fingerprint: lastTriggeredFingerprint)
+        } else if case .suggestions(let items, let reactions, let usedVisual, _, let ask) = overlay.displayState {
+            parkedPills = ParkedPills(.shown(ShownPills(
+                displayState: .suggestions(items, reactions: reactions, usedVisual: usedVisual, ask: ask),
+                suggestions: currentSuggestions,
+                reactions: currentReactions,
+                reactionTargetMessageId: currentReactionTargetMessageId,
+                eventId: activeShownEventId,
+                impression: activeImpression
+            )), epoch: suggestionsEpoch, fingerprint: lastTriggeredFingerprint)
+        } else if fastReactionTask != nil {
+            parkedPills = ParkedPills(.unfinished, epoch: conversation.epoch, fingerprint: lastTriggeredFingerprint)
+        }
+    }
+
+    /// Waits a moment first: after a click on Feishu's send button the draft clears slightly before the sent message shows up.
+    private func returnParkedPills() {
+        guard parkedPills != nil else { return }
+        cancelDebounce()
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.debounceTask = nil
+            guard let parked = self.parkedPills, let snapshot = self.currentSnapshot, self.axMonitor.isLarkFrontmost else { return }
+            self.parkedPills = nil
+            guard parked.canReturn(epoch: self.conversation.epoch, snapshot: snapshot, lastReturnAt: self.hotkeys.lastPlainReturnAt) else { return }
+            switch parked.content {
+            case .unfinished:
+                self.triggerPrediction(for: snapshot, manual: false, forceRefresh: false)
+            case .shown(let pills):
+                self.currentSuggestions = pills.suggestions
+                self.currentReactions = pills.reactions
+                self.currentReactionTargetMessageId = pills.reactionTargetMessageId
+                self.activeShownEventId = pills.eventId
+                self.activeImpression = pills.impression
+                self.overlay.show(pills.displayState, windowFrameCG: snapshot.windowFrameCG, inputBoxFrameCG: snapshot.inputBoxFrameCG)
+                self.syncHotkeyState()
+                AppLog.info("Overlay show state=suggestions source=parked")
+            }
         }
     }
 
@@ -1020,7 +1093,7 @@ final class PredictionCoordinator {
         let gen = predictionGeneration
         predictionTask?.cancel()
         // A pending automatic run would cancel the prediction the user asked for.
-        if manual { debounceTask?.cancel() }
+        if manual { cancelDebounce() }
         fastReactionTask?.cancel()
         fastReactionTask = nil
         dualTrackState = DualTrackOverlayState()
@@ -1807,10 +1880,12 @@ final class PredictionCoordinator {
     /// Predicts for the latest message once the cooldown ends. Uses `debounceTask`, so newer messages, typing,
     /// Return, dismissing and chat switches all replace or cancel it.
     private func retryAfterCooldown(_ remaining: TimeInterval) {
-        debounceTask?.cancel()
+        cancelDebounce()
         debounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64((max(0, remaining) + 0.05) * 1_000_000_000))
-            guard !Task.isCancelled, let self, let snapshot = self.currentSnapshot, !snapshot.chatName.isEmpty else { return }
+            guard !Task.isCancelled, let self else { return }
+            self.debounceTask = nil
+            guard let snapshot = self.currentSnapshot, !snapshot.chatName.isEmpty else { return }
             self.triggerPrediction(for: snapshot, manual: false, forceRefresh: false)
         }
     }
@@ -1940,7 +2015,7 @@ final class PredictionCoordinator {
         fastReactionTask?.cancel()
         fastReactionTask = nil
         dualTrackState = DualTrackOverlayState()
-        debounceTask?.cancel()
+        cancelDebounce()
         reactionFeedbackTask?.cancel()
         reactionFeedbackTask = nil
         pendingUndoReaction = nil
@@ -2226,7 +2301,7 @@ final class PredictionCoordinator {
         }
         continuationEngine.cancel()
         currentContinuation = nil
-        debounceTask?.cancel()
+        cancelDebounce()
         if reactionFeedbackTask == nil && (overlay.isVisible || predictionTask != nil || fastReactionTask != nil) {
             predictionGeneration &+= 1
             predictionTask?.cancel()
@@ -2278,8 +2353,9 @@ final class PredictionCoordinator {
             activeShownEventId = nil
         }
         finishImpression(.dismissed)
-        debounceTask?.cancel()
+        cancelDebounce()
         predictionTask?.cancel()
+        predictionTask = nil
         fastReactionTask?.cancel()
         fastReactionTask = nil
         dualTrackState = DualTrackOverlayState()
@@ -2298,9 +2374,10 @@ final class PredictionCoordinator {
 
     private func cancelAllAndHide() {
         predictionGeneration &+= 1
-        debounceTask?.cancel()
+        cancelDebounce()
         predictionTask?.cancel()
         predictionTask = nil
+        parkedPills = nil
         fastReactionTask?.cancel()
         fastReactionTask = nil
         dualTrackState = DualTrackOverlayState()
