@@ -640,6 +640,35 @@ namespace LarkPredictWin
                     || PasteTargetGuard.Decide("A群", "A群", "我看", null) != PasteTargetDecision.DraftChanged
                     || PasteTargetGuard.Decide("A群", "B群", "我看", "我看") != PasteTargetDecision.ChatChanged)
                     throw new Exception("PasteTargetGuard must block a continuation for another draft or chat");
+                if (PredictionFlowGuard.DecideResume("fp1", true, "fp1", 5000) != ResumeDecision.RestoreFromCache
+                    || PredictionFlowGuard.DecideResume("fp1", false, "fp1", 5000) != ResumeDecision.PredictAgain)
+                    throw new Exception("DecideResume must bring back pills of the same message");
+                if (PredictionFlowGuard.DecideResume("fp1", true, "fp1", 100) != ResumeDecision.Wait)
+                    throw new Exception("DecideResume must wait until a just-emptied draft is known not to be a sent reply");
+                if (PredictionFlowGuard.DecideResume("fp1", true, "fp2", 5000) != ResumeDecision.None
+                    || PredictionFlowGuard.DecideResume(null, true, "", 5000) != ResumeDecision.None)
+                    throw new Exception("DecideResume must ignore another message");
+                string realDataDir = AppPaths.OverrideDataDir;
+                string probeDataDir = Path.Combine(Path.GetTempPath(), "LarkPredictSelfTest-" + Guid.NewGuid().ToString("N"));
+                AppPaths.OverrideDataDir = probeDataDir;
+                try
+                {
+                    var resumeStore = new TelemetryStore();
+                    string resumeId = resumeStore.RecordShown(1, "群", "在吗", new List<ReplySuggestion> { new ReplySuggestion { Label = "确认", Text = "在的" } }, 10, false);
+                    resumeStore.FinalizeExpiredPending(0);
+                    if (!resumeStore.ResumeShown(resumeId) || resumeStore.ResumeShown("missing"))
+                        throw new Exception("ResumeShown must reopen exactly the existing impression");
+                    if (resumeStore.BuildSummary(1).TotalShown != 1 || resumeStore.FinalizeExpiredPending(0) != 1)
+                        throw new Exception("ResumeShown must not add an impression");
+                    resumeStore.RecordClicked(resumeId, 0, "在的");
+                    if (resumeStore.ResumeShown(resumeId))
+                        throw new Exception("ResumeShown must not reopen an adopted impression");
+                }
+                finally
+                {
+                    AppPaths.OverrideDataDir = realDataDir;
+                    try { Directory.Delete(probeDataDir, true); } catch { }
+                }
 
                 // 9c. Zero-PowerShell native in-place executable swap & --wait-pid parser
                 if (ParseWaitPidArg(new[] { "--wait-pid=4242" }) != 4242
@@ -678,7 +707,7 @@ namespace LarkPredictWin
 
                 string report = "SELF_TEST_OK version=" + AppMeta.Version
                     + " flavor=" + AppMeta.BuildFlavor.Replace(" ", "_")
-                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true nativeSwap=true postmanSprites6=true updateUi=true autoSendGuard=true flowGuard=true pasteTargetGuard=true uia=" + liveInfo;
+                    + " defaultGateway=true dpapi=true json=true selfMatch=true classifier=true clamp35=true atomicProposalGuard=true reactionCatalog182=true reactionPoolSplit=true dualTrack=true continuationParser=true impressionGate=true quietTracker=true versionScoreboard=true larkCliParser=true bubbleColor=true diagRedacted=true iconLoaded=true onboardingUi=true setupUi=true badgeFold=true updaterCore=true nativeSwap=true postmanSprites6=true updateUi=true autoSendGuard=true flowGuard=true pasteTargetGuard=true pillResume=true uia=" + liveInfo;
                 File.WriteAllText(Path.Combine(AppPaths.DataDir, "self-test.txt"), report, System.Text.Encoding.UTF8);
                 AppLog.Info(report);
                 return 0;
@@ -693,8 +722,29 @@ namespace LarkPredictWin
         }
     }
 
+    internal enum ResumeDecision
+    {
+        None,
+        Wait,
+        RestoreFromCache,
+        PredictAgain
+    }
+
     internal static class PredictionFlowGuard
     {
+        // Own bubble shows up within this time after a reply was sent, so an emptied draft was really deleted
+        private const double DraftClearedSettleMs = 600;
+
+        /// <summary>
+        /// Decides what to do with pills that were interrupted (left Feishu, typed a draft) once the chat is idle again.
+        /// </summary>
+        public static ResumeDecision DecideResume(string suspendedFp, bool wasShown, string latestFp, double msSinceDraft)
+        {
+            if (string.IsNullOrEmpty(suspendedFp) || !string.Equals(suspendedFp, latestFp, StringComparison.Ordinal)) return ResumeDecision.None;
+            if (msSinceDraft < DraftClearedSettleMs) return ResumeDecision.Wait;
+            return wasShown ? ResumeDecision.RestoreFromCache : ResumeDecision.PredictAgain;
+        }
+
         public static bool ShouldAutoHideForSelfLast(bool manualActive, string manualFp, string snapFp)
         {
             if (manualActive && string.Equals(manualFp ?? "", snapFp ?? "", StringComparison.Ordinal))
@@ -826,6 +876,10 @@ namespace LarkPredictWin
         private List<ReplySuggestion> _currentSuggestions = new List<ReplySuggestion>();
         private string _currentSuggestionsFingerprint = "";
         private string _currentSuggestionsChat = "";
+        private string _shownEventId = "";
+        private string _suspendedFingerprint;
+        private bool _suspendedWasShown;
+        private DateTime _lastDraftSeenUtc = DateTime.MinValue;
         private bool _lastUsedVisual;
         private bool _lastIsMock;
         private string _lastChatName = "";
@@ -1236,6 +1290,7 @@ namespace LarkPredictWin
         private void HandleFeishuLeftForeground()
         {
             CancelPendingPaste("left_foreground");
+            SuspendPills();
             ClearPendingAutoSend();
             ClearManualTriggerState();
             if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
@@ -1336,6 +1391,11 @@ namespace LarkPredictWin
             string enterChat = _latestSnap != null ? (_latestSnap.ChatName ?? "") : _activeChatKey;
             _draftTracker.NoteEnterPressed(enterChat);
             CancelTypingContinuation();
+            if (_suspendedFingerprint != null)
+            {
+                _dismissedFingerprints.Add(_suspendedFingerprint);
+                _suspendedFingerprint = null;
+            }
             if (_overlay.IsBarVisible || HasPendingPredictionTasks())
             {
                 CancelPendingPrediction();
@@ -1479,6 +1539,7 @@ namespace LarkPredictWin
                 ClearManualTriggerState();
                 if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
                 _dismissedFingerprints.Clear();
+                _suspendedFingerprint = null;
                 _lastTriggeredFingerprint = "";
                 _lastNonEmptyDraft = "";
                 _lastNonEmptyDraftChat = "";
@@ -1542,6 +1603,8 @@ namespace LarkPredictWin
                 {
                     return;
                 }
+                _lastDraftSeenUtc = DateTime.UtcNow;
+                SuspendPills();
                 ClearManualTriggerState();
                 if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
                 if (!_hook.IsContinuationVisible && (_overlay.IsBarVisible || HasPendingPredictionTasks()))
@@ -1603,6 +1666,7 @@ namespace LarkPredictWin
                     return;
                 }
                 if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
+                _suspendedFingerprint = null;
                 _quietTracker.Reset(snap.ChatName);
                 if (_overlay.IsBarVisible || HasPendingPredictionTasks())
                 {
@@ -1617,6 +1681,19 @@ namespace LarkPredictWin
             }
 
             if (_dismissedFingerprints.Contains(snap.ContentFingerprint)) return;
+            switch (PredictionFlowGuard.DecideResume(
+                _suspendedFingerprint, _suspendedWasShown, snap.ContentFingerprint, (DateTime.UtcNow - _lastDraftSeenUtc).TotalMilliseconds))
+            {
+                case ResumeDecision.Wait:
+                    return;
+                case ResumeDecision.RestoreFromCache:
+                    RestoreSuspendedPills(snap);
+                    return;
+                case ResumeDecision.PredictAgain:
+                    _suspendedFingerprint = null;
+                    _lastTriggeredFingerprint = "";
+                    break;
+            }
             if (string.Equals(_lastTriggeredFingerprint, snap.ContentFingerprint, StringComparison.Ordinal)) return;
 
             string cachedDebounceChatType = _cfg.LarkCliEnabled ? _larkCli.TryGetCachedChatType(snap.ChatName) : "";
@@ -1668,6 +1745,74 @@ namespace LarkPredictWin
             _currentSuggestions = suggestions;
             _currentSuggestionsChat = chat;
             _currentSuggestionsFingerprint = fingerprint;
+        }
+
+        // Remembers the pills (or the prediction still on its way) that leaving Feishu or typing is about to hide.
+        private void SuspendPills()
+        {
+            if (_burstDebounceTimer != null && _burstDebounceTimer.IsEnabled)
+            {
+                _suspendedFingerprint = _lastTriggeredFingerprint;
+                _suspendedWasShown = false;
+                return;
+            }
+            bool pillsOnScreen = _overlay.IsBarVisible && !_hook.IsContinuationVisible && !_isShowingReactionFeedback
+                && (_dualTrack.HasText || _dualTrack.HasReactions);
+            if (!pillsOnScreen && !HasPendingPredictionTasks()) return;
+            _suspendedFingerprint = _currentSuggestionsFingerprint;
+            _suspendedWasShown = pillsOnScreen && !_lastIsMock;
+        }
+
+        // Same impression as before: skips the gates, the shown counters, the cooldown and the model.
+        private void RestoreSuspendedPills(FeishuChatSnapshot snap)
+        {
+            string fingerprint = _suspendedFingerprint;
+            _suspendedFingerprint = null;
+            _lastTriggeredFingerprint = fingerprint;
+            if (_cooldownRetryTimer != null) _cooldownRetryTimer.Stop();
+
+            var effPolicy = _policy.ResolveForChat(snap.ChatName);
+            bool wantReactions = WantReactions(snap, effPolicy);
+            if (!TryLoadCachedTrack(BuildCacheKey(effPolicy, wantReactions, fingerprint), wantReactions, snap.ChatName, fingerprint)) return;
+
+            RenderDualTrackOverlay(snap);
+            if (_telemetry.ResumeShown(_shownEventId)) TrackPendingEvent(_shownEventId, snap);
+            AppLog.Info("Pills restored from cache text=" + _dualTrack.Suggestions.Count + " rx=" + _dualTrack.Reactions.Count);
+        }
+
+        private bool WantReactions(FeishuChatSnapshot snap, EffectiveChatPolicy effPolicy)
+        {
+            return _cfg.IsEmojiReactionsActive && effPolicy.ReactionEnabled && !snap.IsLastMessageFromSelf;
+        }
+
+        private string BuildCacheKey(EffectiveChatPolicy effPolicy, bool wantReactions, string fingerprint)
+        {
+            return string.Format("{0}|{1}|{2}|v{3}|{4}|{5}",
+                _cfg.ProviderId, _cfg.Model, wantReactions ? _cfg.EffectiveReactionModel() : "norx",
+                effPolicy.PolicyVersion, _cfg.LarkCliEnabled ? "cli1" : "cli0", fingerprint);
+        }
+
+        private bool TryLoadCachedTrack(string cacheKey, bool wantReactions, string chat, string fingerprint)
+        {
+            List<ReplySuggestion> cachedText;
+            List<ReactionSuggestion> cachedRx;
+            bool cachedVis;
+            if (!_cache.TryGet(cacheKey, out cachedText, out cachedRx, out cachedVis)) return false;
+
+            var useRx = wantReactions ? (cachedRx ?? new List<ReactionSuggestion>()) : new List<ReactionSuggestion>();
+            _dualTrack = new DualTrackOverlayState
+            {
+                TextStatus = (cachedText != null && cachedText.Count > 0) ? TextTrackStatus.Ready : TextTrackStatus.Failed,
+                Suggestions = cachedText ?? new List<ReplySuggestion>(),
+                UsedVisual = cachedVis,
+                IsMock = false,
+                ReactionStatus = useRx.Count > 0 ? ReactionTrackStatus.Ready : ReactionTrackStatus.Disabled,
+                Reactions = useRx
+            };
+            BindSuggestions(_dualTrack.Suggestions, chat, fingerprint);
+            _lastUsedVisual = cachedVis;
+            _lastIsMock = false;
+            return _dualTrack.ShouldBeVisible;
         }
 
         private void BlockByGate(GateReason reason, EffectiveChatPolicy effPolicy, string blockedFp)
@@ -1790,6 +1935,7 @@ namespace LarkPredictWin
             }
 
             if (_cooldownRetryTimer != null) _cooldownRetryTimer.Stop();
+            _suspendedFingerprint = null;
             _lastTriggeredFingerprint = incomingFp;
             _activeImpressionKey = impressionKey;
             _activeConversationKey = convKey;
@@ -1841,39 +1987,17 @@ namespace LarkPredictWin
                 return;
             }
 
-            bool wantReactions = _cfg.IsEmojiReactionsActive && effPolicy.ReactionEnabled && !snap.IsLastMessageFromSelf;
-            string cacheKey = string.Format("{0}|{1}|{2}|v{3}|{4}|{5}",
-                _cfg.ProviderId, _cfg.Model, wantReactions ? _cfg.EffectiveReactionModel() : "norx",
-                effPolicy.PolicyVersion, _cfg.LarkCliEnabled ? "cli1" : "cli0", incomingFp);
-
-            List<ReplySuggestion> cachedText;
-            List<ReactionSuggestion> cachedRx;
-            bool cachedVis;
-            if (!isManual && _cache.TryGet(cacheKey, out cachedText, out cachedRx, out cachedVis))
+            bool wantReactions = WantReactions(snap, effPolicy);
+            string cacheKey = BuildCacheKey(effPolicy, wantReactions, incomingFp);
+            if (!isManual && TryLoadCachedTrack(cacheKey, wantReactions, chatKey, incomingFp))
             {
-                var useRx = wantReactions ? (cachedRx ?? new List<ReactionSuggestion>()) : new List<ReactionSuggestion>();
-                _dualTrack = new DualTrackOverlayState
-                {
-                    TextStatus = (cachedText != null && cachedText.Count > 0) ? TextTrackStatus.Ready : TextTrackStatus.Failed,
-                    Suggestions = cachedText ?? new List<ReplySuggestion>(),
-                    UsedVisual = cachedVis,
-                    IsMock = false,
-                    ReactionStatus = useRx.Count > 0 ? ReactionTrackStatus.Ready : ReactionTrackStatus.Disabled,
-                    Reactions = useRx
-                };
-                BindSuggestions(_dualTrack.Suggestions, chatKey, incomingFp);
-                _lastUsedVisual = cachedVis;
-                _lastIsMock = false;
-                if (_dualTrack.ShouldBeVisible)
-                {
-                    _impressionGate.Shown(impressionKey, false);
-                    _quietTracker.Shown(impressionKey, convKey, chatKey, _activeChatType, effPolicy);
-                    _chatLastShownUtc[chatKey] = DateTime.UtcNow;
-                    RenderDualTrackOverlay(snap);
-                    RecordDualTrackTelemetry(snap, effPolicy.PolicyVersion, 0, cachedVis, _dualTrack.Suggestions, _dualTrack.Reactions, _activeLarkCtx, false);
-                    AppLog.Info("Prediction cache hit text=" + _dualTrack.Suggestions.Count + " rx=" + _dualTrack.Reactions.Count);
-                    return;
-                }
+                _impressionGate.Shown(impressionKey, false);
+                _quietTracker.Shown(impressionKey, convKey, chatKey, _activeChatType, effPolicy);
+                _chatLastShownUtc[chatKey] = DateTime.UtcNow;
+                RenderDualTrackOverlay(snap);
+                RecordDualTrackTelemetry(snap, effPolicy.PolicyVersion, 0, _dualTrack.UsedVisual, _dualTrack.Suggestions, _dualTrack.Reactions, _activeLarkCtx, false);
+                AppLog.Info("Prediction cache hit text=" + _dualTrack.Suggestions.Count + " rx=" + _dualTrack.Reactions.Count);
+                return;
             }
 
             // Launch TWO completely independent concurrent tracks (Track A = Text, Track B = Reactions).
@@ -2260,6 +2384,7 @@ namespace LarkPredictWin
             List<ReplySuggestion> suggestions, List<ReactionSuggestion> reactions, LarkCliResolvedContext lctx, bool skip,
             long contextMs = 0, long visualMs = 0, long llmMs = 0, long reactionMs = 0)
         {
+            _shownEventId = "";
             if (skip || !_cfg.EvolutionEnabled || _cfg.MockMode || snap == null) return "";
             string incoming = "";
             if (lctx != null && lctx.Messages != null && lctx.Messages.Count > 0)
@@ -2274,7 +2399,7 @@ namespace LarkPredictWin
                 ? lctx.LastMessageId
                 : (snap.ContentFingerprint ?? "");
 
-            _pendingEventId = _telemetry.RecordShown(
+            _shownEventId = _telemetry.RecordShown(
                 policyVersion,
                 snap.ChatName,
                 incoming,
@@ -2290,11 +2415,17 @@ namespace LarkPredictWin
                 visualMs,
                 llmMs,
                 reactionMs);
+            TrackPendingEvent(_shownEventId, snap);
+            return _pendingEventId;
+        }
+
+        private void TrackPendingEvent(string eventId, FeishuChatSnapshot snap)
+        {
+            _pendingEventId = eventId;
             _pendingEventChat = snap.ChatName;
             _pendingEventAt = DateTime.UtcNow;
             _pendingBaselineLastSelfText = GetBottomSelfMessageText(snap);
             _awaitingPostEnterCheck = false;
-            return _pendingEventId;
         }
 
         private void AdoptReaction(ReactionSuggestion rx)
@@ -2747,6 +2878,7 @@ namespace LarkPredictWin
             CancelPendingPrediction();
             CancelTypingContinuation();
             _dismissedFingerprints.Add(req.Fingerprint);
+            _suspendedFingerprint = null;
             _overlay.HideBar();
             _hook.IsOverlayVisible = false;
             _hook.IsContinuationVisible = false;
@@ -2827,6 +2959,7 @@ namespace LarkPredictWin
         private void DismissCurrent()
         {
             CancelPendingPaste("dismissed");
+            _suspendedFingerprint = null;
             ClearPendingAutoSend();
             ClearManualTriggerState();
             if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
