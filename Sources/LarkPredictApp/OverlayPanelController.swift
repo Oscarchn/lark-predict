@@ -538,11 +538,16 @@ private struct OverlayBarView: View {
     }
 
     private func tabPill(label: String, text: String, maxTextWidth: CGFloat, lineLimit: Int, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        // The panel sizes itself to the ideal size, and text with only a maximum width reports one
+        // line there. A definite width makes it report every line it wraps to.
+        let natural = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12.5)]).width
+        let textWidth = min(ceil(natural) + 2, maxTextWidth)
+        return Button(action: action) {
             OnGlass { scheme in
                 HStack(spacing: 7) {
                     Text("Tab")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .fixedSize()
                         .foregroundStyle(LiquidGlassTokens.ink(for: scheme))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -557,16 +562,18 @@ private struct OverlayBarView: View {
                     Text(label)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(LiquidGlassTokens.inkMuted(for: scheme))
+                        .fixedSize()
                     Text(text)
                         .font(.system(size: 12.5, weight: .regular))
                         .foregroundStyle(LiquidGlassTokens.ink(for: scheme))
                         .lineLimit(lineLimit)
                         .truncationMode(.tail)
-                        .frame(maxWidth: maxTextWidth, alignment: .leading)
+                        .frame(width: textWidth, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 2)
+            .padding(.vertical, natural > maxTextWidth && lineLimit > 1 ? 6 : 2)
             .liquidGlassSurface(in: Capsule(), interactive: true)
         }
         .buttonStyle(.plain)
