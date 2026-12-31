@@ -1450,7 +1450,8 @@ final class PredictionCoordinator {
                 axVisibleFallback: snapshot.visibleMessages,
                 hasVisualAttachment: visualJPEG != nil,
                 isLastMessageFromSelf: resolved.isLastMessageFromSelf,
-                isThread: resolved.isThread
+                isThread: resolved.isThread,
+                owner: owner
             )
 
             // Completely decoupled dual-track concurrency:
@@ -1511,7 +1512,8 @@ final class PredictionCoordinator {
                                 chatName: resolved.chatName,
                                 messages: resolved.messages,
                                 axVisibleFallback: snapshot.visibleMessages,
-                                isThread: resolved.isThread
+                                isThread: resolved.isThread,
+                                owner: owner
                             )
                             var allowedPool = FeishuReactionCatalog.curatedSpecs(forChatType: resolved.chatType).map(\.emojiType)
                             for existing in resolved.messages.last?.reactions ?? [] {

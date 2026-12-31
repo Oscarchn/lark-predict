@@ -579,12 +579,9 @@ public final class GeminiClient: @unchecked Sendable {
         inputLines.append("近期对话记录（按时间正序）：")
 
         if !messages.isEmpty {
-            for msg in messages.suffix(8) {
-                let sender = msg.senderName.isEmpty ? "成员" : msg.senderName
-                let body = msg.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                let clipped = body.count > 220 ? String(body.prefix(220)) + "…" : body
-                inputLines.append("[\(sender)]: \(clipped.isEmpty ? "[\(msg.msgType)]" : clipped)")
-            }
+            let transcript = PromptTranscript(owner: owner, now: Date(), timeZone: .current)
+            inputLines.append(contentsOf: transcript.lines(messages.suffix(8), olderLimit: 220, newestLimit: 600))
+            inputLines.append(PromptTranscript.selfMarkNote)
             if let lastRx = messages.last?.reactions, !lastRx.isEmpty {
                 let summary = lastRx.map { rx in
                     let selfTag = rx.includesSelf ? "(我已点)" : ""

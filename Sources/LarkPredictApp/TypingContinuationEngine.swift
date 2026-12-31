@@ -79,7 +79,8 @@ final class TypingContinuationEngine {
             let prompt = PromptBuilder.buildContinuationUserPrompt(
                 chatName: chatName,
                 messages: recentMessages,
-                draftText: expectedDraft
+                draftText: expectedDraft,
+                owner: owner
             )
 
             let geminiKey = try? keychain.loadSecret(
