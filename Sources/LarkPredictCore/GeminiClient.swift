@@ -72,7 +72,8 @@ public final class GeminiClient: @unchecked Sendable {
         systemInstruction: String,
         userPrompt: String,
         jpegImageData: Data?,
-        includeReactions: Bool = false
+        includeReactions: Bool = false,
+        includeAsk: Bool = false
     ) throws -> Data {
         var userParts: [[String: Any]] = [["text": userPrompt]]
         if let jpegImageData, !jpegImageData.isEmpty {
@@ -114,6 +115,10 @@ public final class GeminiClient: @unchecked Sendable {
                 ],
             ]
             schemaRequired.append("reactions")
+        }
+        if includeAsk {
+            schemaProperties["ask"] = ["type": "STRING"]
+            schemaRequired.append("ask")
         }
 
         let payload: [String: Any] = [
@@ -229,8 +234,9 @@ public final class GeminiClient: @unchecked Sendable {
         model: String,
         systemInstruction: String,
         userPrompt: String,
-        jpegImageData: Data? = nil
-    ) async throws -> (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], metrics: PredictionMetrics) {
+        jpegImageData: Data? = nil,
+        includeAsk: Bool = false
+    ) async throws -> (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], ask: String?, metrics: PredictionMetrics) {
         guard let url = Self.endpointURL(for: model) else {
             throw GeminiClientError.invalidEndpoint
         }
@@ -238,7 +244,8 @@ public final class GeminiClient: @unchecked Sendable {
             model: model,
             systemInstruction: systemInstruction,
             userPrompt: userPrompt,
-            jpegImageData: jpegImageData
+            jpegImageData: jpegImageData,
+            includeAsk: includeAsk
         )
 
         let started = ContinuousClock.now
@@ -258,7 +265,7 @@ public final class GeminiClient: @unchecked Sendable {
             usedVisualContext: jpegImageData != nil
         )
         AppLog.info("Gemini reply model=\(metrics.model) level=\(metrics.thinkingLevel) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms reactions=\(parsed.reactions.count) visual=\(metrics.usedVisualContext) tokens(p=\(metrics.promptTokens),t=\(metrics.thoughtsTokens),c=\(metrics.candidateTokens))")
-        return (parsed.suggestions, parsed.reactions, metrics)
+        return (parsed.suggestions, parsed.reactions, includeAsk ? parsed.ask : nil, metrics)
     }
 
     public func predictReactions(
@@ -1021,6 +1028,7 @@ public final class GeminiClient: @unchecked Sendable {
         }
         let suggestions: [Item]
         let reactions: [ReactionItem]?
+        let ask: String?
     }
 
     private struct RawReactionsOnlyJSON: Decodable {
@@ -1073,6 +1081,7 @@ public final class GeminiClient: @unchecked Sendable {
     public static func parseReplyAndReactionsEnvelope(from data: Data) throws -> (
         suggestions: [ReplySuggestion],
         reactions: [ReactionSuggestion],
+        ask: String?,
         promptTokens: Int,
         thoughtsTokens: Int,
         candidateTokens: Int
@@ -1106,7 +1115,7 @@ public final class GeminiClient: @unchecked Sendable {
             if reactions.count >= 3 { break }
         }
 
-        return (cleaned, reactions, promptTokens, thoughtsTokens, candidateTokens)
+        return (cleaned, reactions, AskLine.clean(decoded.ask), promptTokens, thoughtsTokens, candidateTokens)
     }
 
     public static func parseContinuationEnvelope(from data: Data) throws -> (

@@ -1080,7 +1080,8 @@ final class PredictionCoordinator {
                 threadId: swr.threadId
             )
             overlay.show(
-                .suggestions(swr.suggestions, reactions: swrReactions, usedVisual: swr.usedVisualContext),
+                .suggestions(swr.suggestions, reactions: swrReactions, usedVisual: swr.usedVisualContext,
+                             ask: config.askLineEnabled ? swr.ask : nil),
                 windowFrameCG: axMonitor.latestWindowFrameCG.width > 50 ? axMonitor.latestWindowFrameCG : snapshot.windowFrameCG,
                 inputBoxFrameCG: axMonitor.latestInputFrameCG ?? snapshot.inputBoxFrameCG
             )
@@ -1263,6 +1264,7 @@ final class PredictionCoordinator {
                     suggestions: swr.suggestions,
                     reactions: swr.reactions,
                     usedVisualContext: swr.usedVisualContext,
+                    ask: swr.ask,
                     chatId: resolved.chatId,
                     chatType: resolved.chatType,
                     lastMessageId: resolved.lastMessageId,
@@ -1291,6 +1293,7 @@ final class PredictionCoordinator {
                         suggestions: hit.suggestions,
                         reactions: hit.reactions,
                         usedVisualContext: hit.usedVisualContext,
+                        ask: hit.ask,
                         chatId: resolved.chatId,
                         chatType: resolved.chatType,
                         lastMessageId: resolved.lastMessageId,
@@ -1311,7 +1314,8 @@ final class PredictionCoordinator {
                     modelName: self.config.model
                 )
                 self.overlay.show(
-                    .suggestions(hit.suggestions, reactions: filteredReactions, usedVisual: hit.usedVisualContext),
+                    .suggestions(hit.suggestions, reactions: filteredReactions, usedVisual: hit.usedVisualContext,
+                                 ask: self.config.askLineEnabled ? hit.ask : nil),
                     windowFrameCG: self.axMonitor.latestWindowFrameCG.width > 50 ? self.axMonitor.latestWindowFrameCG : snapshot.windowFrameCG,
                     inputBoxFrameCG: self.axMonitor.latestInputFrameCG ?? snapshot.inputBoxFrameCG
                 )
@@ -1437,12 +1441,14 @@ final class PredictionCoordinator {
             self.cachedOwnerProfile = owner
             guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
 
+            let wantsAsk = self.config.askLineEnabled && AskLine.isWorthAsking(messages: resolved.messages, owner: owner)
             let systemPrompt = PromptBuilder.buildReplySystemInstruction(
                 owner: owner,
                 styleSamples: self.config.styleSamples,
                 policy: effectivePolicy,
                 chatType: resolved.chatType,
-                includeReactions: false
+                includeReactions: false,
+                includeAsk: wantsAsk
             )
             let userPrompt = PromptBuilder.buildReplyUserPrompt(
                 chatName: resolved.chatName,
@@ -1468,7 +1474,8 @@ final class PredictionCoordinator {
                 text: swrHit != nil ? .ready(swrHit!.suggestions, usedVisual: swrHit!.usedVisualContext) : .loading,
                 reaction: shouldRunReactions
                     ? .loading
-                    : (swrHit != nil ? .ready(self.currentReactions) : .disabled)
+                    : (swrHit != nil ? .ready(self.currentReactions) : .disabled),
+                ask: self.config.askLineEnabled ? swrHit?.ask : nil
             )
             self.dualTrackImpressionNotedGen = (swrHit != nil) ? gen : 0
 
@@ -1644,7 +1651,7 @@ final class PredictionCoordinator {
             }
 
             do {
-                let result: (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], metrics: PredictionMetrics)
+                let result: (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], ask: String?, metrics: PredictionMetrics)
                 switch provider {
                 case .openRouter:
                     result = try await self.openRouter.predictReplies(
@@ -1654,7 +1661,8 @@ final class PredictionCoordinator {
                         reasoningEffort: self.config.openRouterReasoningEffort,
                         systemInstruction: systemPrompt,
                         userPrompt: userPrompt,
-                        jpegImageData: visualJPEG
+                        jpegImageData: visualJPEG,
+                        includeAsk: wantsAsk
                     )
                 case .gemini:
                     result = try await self.gemini.predictReplies(
@@ -1662,7 +1670,8 @@ final class PredictionCoordinator {
                         model: self.config.model,
                         systemInstruction: systemPrompt,
                         userPrompt: userPrompt,
-                        jpegImageData: visualJPEG
+                        jpegImageData: visualJPEG,
+                        includeAsk: wantsAsk
                     )
                 }
                 guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
@@ -1697,11 +1706,13 @@ final class PredictionCoordinator {
                 let readyReactions = self.dualTrackState.reactions
                 self.currentSuggestions = finalSuggestions
                 self.dualTrackState.text = .ready(finalSuggestions, usedVisual: visualJPEG != nil)
+                self.dualTrackState.ask = result.ask
                 self.cache.set(
                     cacheKey,
                     suggestions: finalSuggestions,
                     reactions: readyReactions,
-                    usedVisualContext: visualJPEG != nil
+                    usedVisualContext: visualJPEG != nil,
+                    ask: result.ask
                 )
                 if !resolved.isLastMessageFromSelf {
                     self.cache.setByFingerprint(
@@ -1709,6 +1720,7 @@ final class PredictionCoordinator {
                         suggestions: finalSuggestions,
                         reactions: readyReactions,
                         usedVisualContext: visualJPEG != nil,
+                        ask: result.ask,
                         chatId: resolved.chatId,
                         chatType: resolved.chatType,
                         lastMessageId: resolved.lastMessageId,

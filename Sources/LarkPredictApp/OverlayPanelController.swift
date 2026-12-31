@@ -242,6 +242,34 @@ private struct OverlayBarView: View {
     @State private var hoveredReactionId: String?
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if case .suggestions(_, _, _, _, let ask?) = viewModel.displayState {
+                askLine(ask)
+            }
+            bar
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 3)
+        .fixedSize()
+    }
+
+    private func askLine(_ ask: String) -> some View {
+        HStack(spacing: 5) {
+            Text("要你")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(LiquidGlassTokens.terracotta(for: colorScheme))
+            Text(ask)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(LiquidGlassTokens.ink(for: colorScheme))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 3)
+        .liquidGlassSurface(in: Capsule(), interactive: false)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var bar: some View {
         HStack(spacing: 8) {
             switch viewModel.displayState {
             case .hidden:
@@ -257,7 +285,7 @@ private struct OverlayBarView: View {
                 loadingBody
                 actionCluster(showRefresh: false)
 
-            case .suggestions(let items, let reactions, let usedVisual, let reactionsLoading):
+            case .suggestions(let items, let reactions, let usedVisual, let reactionsLoading, _):
                 if !reactions.isEmpty {
                     reactionDropletCluster(reactions: Array(reactions.prefix(3)))
                 } else if reactionsLoading {
@@ -277,9 +305,6 @@ private struct OverlayBarView: View {
                 actionCluster(showRefresh: false)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 3)
-        .fixedSize()
     }
 
     private func reactionDropletCluster(reactions: [ReactionSuggestion]) -> some View {

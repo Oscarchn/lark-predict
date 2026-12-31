@@ -30,6 +30,7 @@ public final class PredictionCache: @unchecked Sendable {
         public let suggestions: [ReplySuggestion]
         public let reactions: [ReactionSuggestion]
         public let usedVisualContext: Bool
+        public let ask: String?
         public let storedAt: Date
     }
 
@@ -37,6 +38,7 @@ public final class PredictionCache: @unchecked Sendable {
         public let suggestions: [ReplySuggestion]
         public let reactions: [ReactionSuggestion]
         public let usedVisualContext: Bool
+        public let ask: String?
         public let chatId: String
         public let chatType: String
         public let isOwnerMentioned: Bool
@@ -93,11 +95,12 @@ public final class PredictionCache: @unchecked Sendable {
         suggestions: [ReplySuggestion],
         reactions: [ReactionSuggestion] = [],
         usedVisualContext: Bool,
+        ask: String? = nil,
         now: Date = Date()
     ) {
         lock.lock()
         defer { lock.unlock() }
-        entries[key] = Entry(suggestions: suggestions, reactions: reactions, usedVisualContext: usedVisualContext, storedAt: now)
+        entries[key] = Entry(suggestions: suggestions, reactions: reactions, usedVisualContext: usedVisualContext, ask: ask, storedAt: now)
         touchLocked(key)
         while accessOrder.count > capacity {
             let evicted = accessOrder.removeFirst()
@@ -124,6 +127,7 @@ public final class PredictionCache: @unchecked Sendable {
         suggestions: [ReplySuggestion],
         reactions: [ReactionSuggestion] = [],
         usedVisualContext: Bool,
+        ask: String? = nil,
         chatId: String,
         chatType: String,
         lastMessageId: String,
@@ -139,6 +143,7 @@ public final class PredictionCache: @unchecked Sendable {
             suggestions: suggestions,
             reactions: reactions,
             usedVisualContext: usedVisualContext,
+            ask: ask,
             chatId: chatId,
             chatType: chatType,
             isOwnerMentioned: isOwnerMentioned,
@@ -170,6 +175,7 @@ public final class PredictionCache: @unchecked Sendable {
             suggestions: existing.suggestions,
             reactions: reactions,
             usedVisualContext: existing.usedVisualContext,
+            ask: existing.ask,
             storedAt: existing.storedAt
         )
     }
@@ -183,6 +189,7 @@ public final class PredictionCache: @unchecked Sendable {
             suggestions: existing.suggestions,
             reactions: reactions,
             usedVisualContext: existing.usedVisualContext,
+            ask: existing.ask,
             chatId: existing.chatId,
             chatType: existing.chatType,
             isOwnerMentioned: existing.isOwnerMentioned,

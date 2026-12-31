@@ -92,24 +92,26 @@ public final class OpenRouterClient: @unchecked Sendable {
         useStructuredSchema: Bool = true,
         includeReasoning: Bool = true,
         includeTemperature: Bool = true,
-        includeReactions: Bool = false
+        includeReactions: Bool = false,
+        includeAsk: Bool = false
     ) throws -> Data {
         let modelId = normalizedModelId(model)
         let effort = normalizedReasoningEffort(reasoningEffort)
 
+        let askField = includeAsk ? #","ask":"对方要你做的事，没有就留空""# : ""
         let jsonContract: String
         if includeReactions {
             jsonContract = """
 
             请严格只输出一个合法 JSON 对象（不要 Markdown 代码块、不要额外解释），字段格式如下：
-            {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}],"reactions":[{"emojiType":"OK","label":"收到"}]}
+            {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}],"reactions":[{"emojiType":"OK","label":"收到"}]\(askField)}
             其中 reactions 在无需表情表态时返回空数组 []。
             """
         } else {
             jsonContract = """
 
             请严格只输出一个合法 JSON 对象（不要 Markdown 代码块、不要额外解释），字段格式如下：
-            {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}]}
+            {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}]\(askField)}
             """
         }
         let fullSystemPrompt = systemInstruction + jsonContract
@@ -188,6 +190,10 @@ public final class OpenRouterClient: @unchecked Sendable {
                     ],
                 ]
                 required.append("reactions")
+            }
+            if includeAsk {
+                properties["ask"] = ["type": "string"]
+                required.append("ask")
             }
             payload["response_format"] = [
                 "type": "json_schema",
@@ -327,8 +333,9 @@ public final class OpenRouterClient: @unchecked Sendable {
         reasoningEffort: String = "low",
         systemInstruction: String,
         userPrompt: String,
-        jpegImageData: Data? = nil
-    ) async throws -> (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], metrics: PredictionMetrics) {
+        jpegImageData: Data? = nil,
+        includeAsk: Bool = false
+    ) async throws -> (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], ask: String?, metrics: PredictionMetrics) {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
             throw OpenRouterClientError.missingAPIKey
@@ -358,7 +365,8 @@ public final class OpenRouterClient: @unchecked Sendable {
                 reasoningEffort: effort,
                 useStructuredSchema: useSchema,
                 includeReasoning: includeReasoning,
-                includeTemperature: includeTemp
+                includeTemperature: includeTemp,
+                includeAsk: includeAsk
             )
             do {
                 let (data, code) = try await postWithTransientRetry(url: url, apiKey: trimmedKey, bodyData: bodyData)
@@ -414,7 +422,7 @@ public final class OpenRouterClient: @unchecked Sendable {
             usedVisualContext: attachImage
         )
         AppLog.info("OpenRouter reply model=\(metrics.model) effort=\(effort) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms reactions=\(parsed.reactions.count) visual=\(metrics.usedVisualContext) tokens(p=\(metrics.promptTokens),t=\(metrics.thoughtsTokens),c=\(metrics.candidateTokens))")
-        return (parsed.suggestions, parsed.reactions, metrics)
+        return (parsed.suggestions, parsed.reactions, includeAsk ? parsed.ask : nil, metrics)
     }
 
     public func predictReactions(
@@ -688,11 +696,13 @@ public final class OpenRouterClient: @unchecked Sendable {
         }
         let suggestions: [Item]
         let reactions: [ReactionItem]?
+        let ask: String?
     }
 
     public static func parseChatCompletionsReplyEnvelope(from data: Data) throws -> (
         suggestions: [ReplySuggestion],
         reactions: [ReactionSuggestion],
+        ask: String?,
         promptTokens: Int,
         thoughtsTokens: Int,
         candidateTokens: Int
@@ -723,7 +733,7 @@ public final class OpenRouterClient: @unchecked Sendable {
             if reactions.count >= 3 { break }
         }
 
-        return (cleaned, reactions, promptTokens, thoughtsTokens, candidateTokens)
+        return (cleaned, reactions, AskLine.clean(decoded.ask), promptTokens, thoughtsTokens, candidateTokens)
     }
 
     private struct RawReactionsOnlyJSON: Decodable {

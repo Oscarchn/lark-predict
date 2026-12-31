@@ -70,7 +70,7 @@ if CommandLine.arguments.contains("--smoke-test") {
         )
 
         do {
-            let (suggestions, reactions, m1) = try await gemini.predictReplies(
+            let (suggestions, reactions, _, m1) = try await gemini.predictReplies(
                 apiKey: apiKey,
                 model: "gemini-4-hydrogen",
                 systemInstruction: sys,
@@ -203,7 +203,7 @@ if CommandLine.arguments.contains("--smoke-test-openrouter") {
         )
 
         do {
-            let (suggestions, reactions, m) = try await openRouter.predictReplies(
+            let (suggestions, reactions, _, m) = try await openRouter.predictReplies(
                 apiKey: apiKey,
                 baseURL: cfg.openRouterBaseURL,
                 model: LarkPredictConfig.openRouterMuseEmberFreeModel,

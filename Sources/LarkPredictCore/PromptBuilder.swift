@@ -18,7 +18,8 @@ public enum PromptBuilder {
         styleSamples: [String],
         policy: EffectiveChatPolicy,
         chatType: String = "group",
-        includeReactions: Bool = false
+        includeReactions: Bool = false,
+        includeAsk: Bool = false
     ) -> String {
         let clampedChars = min(35, max(8, policy.maxReplyChars))
         let intents = policy.intentPresets.isEmpty ? ["确认", "追问", "推进"] : policy.intentPresets
@@ -51,6 +52,9 @@ public enum PromptBuilder {
         ])
         for directive in policy.toneDirectives.prefix(4) {
             parts.append("- 额外策略偏好：\(directive)")
+        }
+        if includeAsk {
+            parts.append("- \(AskLine.promptRule)")
         }
         if includeReactions {
             parts.append(contentsOf: buildReactionRulesLines(policy: policy, chatType: chatType))
