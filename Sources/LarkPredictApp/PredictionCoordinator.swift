@@ -1309,10 +1309,15 @@ final class PredictionCoordinator {
                 self.telemetryStore.recordGate(policyVersion: effectivePolicy.policyVersion, chatId: resolved.chatId, reason: .cooldown)
                 AppLog.info("Overlay skip reason=cooldown(\(Int(effectivePolicy.cooldownSeconds))s)")
                 self.predictionTask = nil
-                if self.overlay.displayState == .loading {
-                    self.overlay.hide()
-                    self.syncHotkeyState()
-                }
+                // A newer message arrived: the visible pills answer the previous one.
+                self.activeImpression = nil
+                self.activeShownEventId = nil
+                self.currentSuggestions = []
+                self.currentReactions = []
+                self.currentReactionTargetMessageId = ""
+                self.overlay.hide()
+                self.syncHotkeyState()
+                self.retryAfterCooldown(effectivePolicy.cooldownSeconds - Date().timeIntervalSince(lastAt))
                 return
             }
 
@@ -1747,6 +1752,17 @@ final class PredictionCoordinator {
                 AppLog.error("Text track failed (reaction track unaffected): \(error.localizedDescription)")
                 self.renderDualTrackOverlay(fallbackSnapshot: snapshot)
             }
+        }
+    }
+
+    /// Predicts for the latest message once the cooldown ends. Uses `debounceTask`, so newer messages, typing,
+    /// Return, dismissing and chat switches all replace or cancel it.
+    private func retryAfterCooldown(_ remaining: TimeInterval) {
+        debounceTask?.cancel()
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64((max(0, remaining) + 0.05) * 1_000_000_000))
+            guard !Task.isCancelled, let self, let snapshot = self.currentSnapshot, !snapshot.chatName.isEmpty else { return }
+            self.triggerPrediction(for: snapshot, manual: false, forceRefresh: false)
         }
     }
 
