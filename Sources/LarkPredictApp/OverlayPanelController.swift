@@ -24,6 +24,7 @@ final class OverlayViewModel: ObservableObject {
     var onSelectReaction: ((ReactionSuggestion) -> Void)?
     var onUndoReaction: (() -> Void)?
     var onAcceptContinuation: ((String) -> Void)?
+    var onAcceptDraftRewrite: (() -> Void)?
     var onRefresh: (() -> Void)?
     var onDismiss: (() -> Void)?
 }
@@ -42,6 +43,9 @@ final class OverlayPanelController {
     }
     var onAcceptContinuation: ((String) -> Void)? {
         didSet { viewModel.onAcceptContinuation = onAcceptContinuation }
+    }
+    var onAcceptDraftRewrite: (() -> Void)? {
+        didSet { viewModel.onAcceptDraftRewrite = onAcceptDraftRewrite }
     }
     var onRefreshRequested: (() -> Void)? {
         didSet { viewModel.onRefresh = onRefreshRequested }
@@ -233,6 +237,15 @@ final class OverlayPanelController {
     }
 }
 
+/// Glass picks its own light or dark look from what is behind it, and hands that look to the views
+/// inside it. Text placed on glass has to read it there; the bar's own scheme can be the opposite.
+private struct OnGlass<Content: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    @ViewBuilder let content: (ColorScheme) -> Content
+
+    var body: some View { content(scheme) }
+}
+
 private struct OverlayBarView: View {
     @ObservedObject var viewModel: OverlayViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -242,6 +255,36 @@ private struct OverlayBarView: View {
     @State private var hoveredReactionId: String?
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if case .suggestions(_, _, _, _, let ask?) = viewModel.displayState {
+                askLine(ask)
+            }
+            bar
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 3)
+        .fixedSize()
+    }
+
+    private func askLine(_ ask: String) -> some View {
+        OnGlass { scheme in
+            HStack(spacing: 5) {
+                Text("要你")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(LiquidGlassTokens.terracotta(for: scheme))
+                Text(ask)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(LiquidGlassTokens.ink(for: scheme))
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 3)
+        .liquidGlassSurface(in: Capsule(), interactive: false)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var bar: some View {
         HStack(spacing: 8) {
             switch viewModel.displayState {
             case .hidden:
@@ -257,7 +300,7 @@ private struct OverlayBarView: View {
                 loadingBody
                 actionCluster(showRefresh: false)
 
-            case .suggestions(let items, let reactions, let usedVisual, let reactionsLoading):
+            case .suggestions(let items, let reactions, let usedVisual, let reactionsLoading, _):
                 if !reactions.isEmpty {
                     reactionDropletCluster(reactions: Array(reactions.prefix(3)))
                 } else if reactionsLoading {
@@ -272,14 +315,15 @@ private struct OverlayBarView: View {
                 continuationBody(suffix: suffix)
                 actionCluster(showRefresh: false)
 
+            case .draftRewrite(let rewrite):
+                draftRewriteBody(rewrite)
+                actionCluster(showRefresh: false)
+
             case .reactionFeedback(let feedback):
                 reactionFeedbackBody(feedback)
                 actionCluster(showRefresh: false)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 3)
-        .fixedSize()
     }
 
     private func reactionDropletCluster(reactions: [ReactionSuggestion]) -> some View {
@@ -460,36 +504,76 @@ private struct OverlayBarView: View {
         .liquidGlassSurface(in: Capsule(), interactive: true)
     }
 
+    @ViewBuilder
+    private func draftRewriteBody(_ rewrite: DraftRewriteState) -> some View {
+        switch rewrite {
+        case .working:
+            OnGlass { scheme in
+                HStack(spacing: 9) {
+                    WashiThinkingDots()
+                    Text("正在连成一句")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(LiquidGlassTokens.inkSecondary(for: scheme))
+                }
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 3)
+            .liquidGlassSurface(in: Capsule(), interactive: false)
+        case .ready(let sentence):
+            tabPill(label: "替换", text: sentence, maxTextWidth: 460, lineLimit: 3) { viewModel.onAcceptDraftRewrite?() }
+        case .note(let note):
+            OnGlass { scheme in
+                Text(note)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(LiquidGlassTokens.inkSecondary(for: scheme))
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 3)
+            .liquidGlassSurface(in: Capsule(), interactive: false)
+        }
+    }
+
     private func continuationBody(suffix: String) -> some View {
-        Button {
-            viewModel.onAcceptContinuation?(suffix)
-        } label: {
-            HStack(spacing: 7) {
-                Text("Tab")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(LiquidGlassTokens.ink(for: colorScheme))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(LiquidGlassTokens.track(for: colorScheme))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(LiquidGlassTokens.rim(for: colorScheme), lineWidth: 0.6)
-                    )
-                Text("续写")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(LiquidGlassTokens.inkMuted(for: colorScheme))
-                Text(suffix)
-                    .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(LiquidGlassTokens.ink(for: colorScheme))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: 320, alignment: .leading)
+        tabPill(label: "续写", text: suffix, maxTextWidth: 320, lineLimit: 1) { viewModel.onAcceptContinuation?(suffix) }
+    }
+
+    private func tabPill(label: String, text: String, maxTextWidth: CGFloat, lineLimit: Int, action: @escaping () -> Void) -> some View {
+        // The panel sizes itself to the ideal size, and text with only a maximum width reports one
+        // line there. A definite width makes it report every line it wraps to.
+        let natural = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12.5)]).width
+        let textWidth = min(ceil(natural) + 2, maxTextWidth)
+        return Button(action: action) {
+            OnGlass { scheme in
+                HStack(spacing: 7) {
+                    Text("Tab")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .fixedSize()
+                        .foregroundStyle(LiquidGlassTokens.ink(for: scheme))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(LiquidGlassTokens.track(for: scheme))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(LiquidGlassTokens.rim(for: scheme), lineWidth: 0.6)
+                        )
+                    Text(label)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(LiquidGlassTokens.inkMuted(for: scheme))
+                        .fixedSize()
+                    Text(text)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(LiquidGlassTokens.ink(for: scheme))
+                        .lineLimit(lineLimit)
+                        .truncationMode(.tail)
+                        .frame(width: textWidth, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 2)
+            .padding(.vertical, natural > maxTextWidth && lineLimit > 1 ? 6 : 2)
             .liquidGlassSurface(in: Capsule(), interactive: true)
         }
         .buttonStyle(.plain)

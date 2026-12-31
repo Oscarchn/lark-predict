@@ -397,10 +397,13 @@ public enum ReactionTrackState: Equatable, Sendable {
 public struct DualTrackOverlayState: Equatable, Sendable {
     public var text: TextTrackState
     public var reaction: ReactionTrackState
+    /// What the other side wants, for long messages. Shown with the text pills.
+    public var ask: String?
 
-    public init(text: TextTrackState = .idle, reaction: ReactionTrackState = .disabled) {
+    public init(text: TextTrackState = .idle, reaction: ReactionTrackState = .disabled, ask: String? = nil) {
         self.text = text
         self.reaction = reaction
+        self.ask = ask
     }
 
     public var suggestions: [ReplySuggestion] {
@@ -432,7 +435,7 @@ public struct DualTrackOverlayState: Equatable, Sendable {
 
         switch text {
         case .ready(let items, let vis) where !items.isEmpty:
-            return .suggestions(items, reactions: readyReactions, usedVisual: vis, reactionsLoading: reactionLoading)
+            return .suggestions(items, reactions: readyReactions, usedVisual: vis, reactionsLoading: reactionLoading, ask: ask)
         case .loading:
             if !readyReactions.isEmpty {
                 return .loadingWithReactions(readyReactions)
@@ -450,13 +453,22 @@ public struct DualTrackOverlayState: Equatable, Sendable {
     }
 }
 
+/// Progress of turning a keyword draft into one sentence.
+public enum DraftRewriteState: Equatable, Sendable {
+    case working
+    case ready(String)
+    /// Why there is no sentence.
+    case note(String)
+}
+
 /// Overlay display state rendered by `OverlayPanelController`.
 public enum OverlayDisplayState: Equatable, Sendable {
     case hidden
     case loading
     case loadingWithReactions([ReactionSuggestion])
-    case suggestions([ReplySuggestion], reactions: [ReactionSuggestion] = [], usedVisual: Bool, reactionsLoading: Bool = false)
+    case suggestions([ReplySuggestion], reactions: [ReactionSuggestion] = [], usedVisual: Bool, reactionsLoading: Bool = false, ask: String? = nil)
     case continuation(String)
+    case draftRewrite(DraftRewriteState)
     case reactionFeedback(ReactionFeedbackState)
 }
 
@@ -581,6 +593,7 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
     public var larkCliPath: String
     public var visualFallbackEnabled: Bool
     public var typingContinuationEnabled: Bool
+    public var askLineEnabled: Bool
     public var typingPauseMs: Int
     public var shiftClickSendEnabled: Bool
     public var adoptAction: AdoptAction
@@ -643,6 +656,7 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
         larkCliPath: String = "/opt/homebrew/bin/lark-cli",
         visualFallbackEnabled: Bool = true,
         typingContinuationEnabled: Bool = true,
+        askLineEnabled: Bool = true,
         typingPauseMs: Int = 400,
         shiftClickSendEnabled: Bool = false,
         adoptAction: AdoptAction = .fill,
@@ -684,6 +698,7 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
         self.larkCliPath = larkCliPath
         self.visualFallbackEnabled = visualFallbackEnabled
         self.typingContinuationEnabled = typingContinuationEnabled
+        self.askLineEnabled = askLineEnabled
         self.typingPauseMs = typingPauseMs
         self.shiftClickSendEnabled = shiftClickSendEnabled
         self.adoptAction = adoptAction
@@ -742,6 +757,7 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
         larkCliPath = try c.decodeIfPresent(String.self, forKey: .larkCliPath) ?? d.larkCliPath
         visualFallbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .visualFallbackEnabled) ?? d.visualFallbackEnabled
         typingContinuationEnabled = try c.decodeIfPresent(Bool.self, forKey: .typingContinuationEnabled) ?? d.typingContinuationEnabled
+        askLineEnabled = try c.decodeIfPresent(Bool.self, forKey: .askLineEnabled) ?? d.askLineEnabled
         typingPauseMs = try c.decodeIfPresent(Int.self, forKey: .typingPauseMs) ?? d.typingPauseMs
         shiftClickSendEnabled = try c.decodeIfPresent(Bool.self, forKey: .shiftClickSendEnabled) ?? d.shiftClickSendEnabled
         adoptAction = (try c.decodeIfPresent(String.self, forKey: .adoptAction)).flatMap(AdoptAction.init(rawValue:)) ?? d.adoptAction

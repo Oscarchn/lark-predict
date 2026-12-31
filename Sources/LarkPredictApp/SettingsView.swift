@@ -479,6 +479,14 @@ struct SettingsView: View {
                     }
                 ))
 
+                Toggle("长消息点题（对方发长消息时，多一行「要你：……」）", isOn: Binding(
+                    get: { config.askLineEnabled },
+                    set: { val in
+                        config.askLineEnabled = val
+                        coordinator.updateConfig { $0.askLineEnabled = val }
+                    }
+                ))
+
                 Toggle("演示模式（使用 Mock 建议测试浮条与粘贴，不请求模型）", isOn: Binding(
                     get: { config.mockMode },
                     set: { val in

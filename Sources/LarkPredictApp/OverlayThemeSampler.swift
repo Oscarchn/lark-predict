@@ -50,8 +50,9 @@ final class OverlayThemeSampler {
             let filter = SCContentFilter(desktopIndependentWindow: target)
             let cfg = SCStreamConfiguration()
             cfg.sourceRect = rel
-            cfg.width = 100
-            cfg.height = 2
+            // Same shape as the strip: a mismatched size leaves part of the image empty.
+            cfg.width = Int(rel.width)
+            cfg.height = Int(stripHeight)
             cfg.showsCursor = false
 
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
@@ -80,15 +81,11 @@ final class OverlayThemeSampler {
 
         // Sample the middle scanline to average away borders.
         let row = h / 2
-        var votes: [Bool] = []
-        for frac in sampleFractions {
+        let pixels = sampleFractions.map { frac in
             let x = min(w - 1, max(0, Int(frac * CGFloat(w))))
             let off = (row * w + x) * 4
-            let r = Int(ptr[off])
-            let g = Int(ptr[off + 1])
-            let b = Int(ptr[off + 2])
-            votes.append(ThemeClassifier.isDarkSurface(r: r, g: g, b: b))
+            return ThemeClassifier.Pixel(r: Int(ptr[off]), g: Int(ptr[off + 1]), b: Int(ptr[off + 2]), a: Int(ptr[off + 3]))
         }
-        return ThemeClassifier.majorityIsDark(votes)
+        return ThemeClassifier.isDark(premultiplied: pixels)
     }
 }

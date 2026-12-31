@@ -99,6 +99,21 @@ final class LarkAXMonitor {
         return trusted
     }
 
+    /// Whether the input box holds anything besides text, such as an image, a sticker or an @mention chip.
+    func inputHasRichContent() -> Bool {
+        guard let inputElement = latestInputElement else { return false }
+        let richRoles: Set<String> = [kAXImageRole as String, "AXLink", kAXButtonRole as String]
+        var queue = childrenAttr(inputElement, kAXChildrenAttribute) ?? []
+        var visited = 0
+        while !queue.isEmpty, visited < 80 {
+            let element = queue.removeFirst()
+            visited += 1
+            if let role = stringAttr(element, kAXRoleAttribute), richRoles.contains(role) { return true }
+            queue.append(contentsOf: childrenAttr(element, kAXChildrenAttribute) ?? [])
+        }
+        return false
+    }
+
     /// Returns `false` when Lark could not be read, so the latest state may be outdated.
     @discardableResult
     func pollNow() -> Bool {

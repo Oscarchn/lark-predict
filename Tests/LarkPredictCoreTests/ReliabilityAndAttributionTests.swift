@@ -281,7 +281,7 @@ final class ReliabilityAndAttributionTests: XCTestCase {
         let rxRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: rxData) as? [String: Any])
         XCTAssertEqual(rxRoot["max_tokens"] as? Int, 1024)
 
-        let contData = try OpenRouterClient.buildContinuationRequestBody(
+        let contData = try OpenRouterClient.buildDraftTextRequestBody(
             model: LarkPredictConfig.openRouterMuseEmberFreeModel,
             systemInstruction: PromptBuilder.buildContinuationSystemInstruction(
                 owner: OwnerProfile(selfName: "Alex"),
@@ -303,8 +303,8 @@ final class ReliabilityAndAttributionTests: XCTestCase {
         let fakeResp = """
         {"choices":[{"message":{"role":"assistant","content":"```json\\n{\\"continuation\\":\\"三点我同步下进度\\"}\\n```"}}],"usage":{"prompt_tokens":80,"completion_tokens":14}}
         """
-        let parsed = try OpenRouterClient.parseChatCompletionsContinuationEnvelope(from: Data(fakeResp.utf8))
-        XCTAssertEqual(parsed.continuation, "三点我同步下进度")
+        let parsed = try OpenRouterClient.parseChatCompletionsDraftTextEnvelope(from: Data(fakeResp.utf8))
+        XCTAssertEqual(parsed.text, "三点我同步下进度")
         XCTAssertEqual(parsed.promptTokens, 80)
         XCTAssertEqual(parsed.candidateTokens, 14)
     }
@@ -619,15 +619,15 @@ final class ReliabilityAndAttributionTests: XCTestCase {
         let fenced = """
         {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"```json\\n{\\"continuation\\":\\"三点对齐下进度\\"}\\n```"}]}}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":9}}
         """
-        let parsed = try GeminiClient.parseContinuationEnvelope(from: Data(fenced.utf8))
-        XCTAssertEqual(parsed.continuation, "三点对齐下进度")
+        let parsed = try GeminiClient.parseDraftTextEnvelope(from: Data(fenced.utf8))
+        XCTAssertEqual(parsed.text, "三点对齐下进度")
         XCTAssertEqual(parsed.promptTokens, 40)
         XCTAssertEqual(parsed.candidateTokens, 9)
 
         let truncated = """
         {"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"{\\"continuation\\":\\"被截断"}]}}]}
         """
-        XCTAssertThrowsError(try GeminiClient.parseContinuationEnvelope(from: Data(truncated.utf8))) { err in
+        XCTAssertThrowsError(try GeminiClient.parseDraftTextEnvelope(from: Data(truncated.utf8))) { err in
             XCTAssertEqual(err as? GeminiClientError, .truncatedMaxTokens)
         }
     }

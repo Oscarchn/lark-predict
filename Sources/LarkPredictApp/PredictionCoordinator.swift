@@ -99,7 +99,19 @@ final class PredictionCoordinator {
     private var currentContinuation: String?
     /// The draft and conversation `currentContinuation` continues.
     private var continuationOrigin: (epoch: UInt64, draft: String) = (0, "")
+    /// The keyword draft being turned into a sentence. `sentence` is nil while the model works and for notes.
+    private var draftRewrite: (epoch: UInt64, draft: String, sentence: String?)?
+    private var draftRewriteTask: Task<Void, Never>?
     private var activeShownEventId: String?
+    private struct ShownPills {
+        let displayState: OverlayDisplayState
+        let suggestions: [ReplySuggestion]
+        let reactions: [ReactionSuggestion]
+        let reactionTargetMessageId: String
+        let eventId: String?
+        let impression: (key: ImpressionGate.Key, chatId: String, policy: EffectiveChatPolicy)?
+    }
+    private var parkedPills: ParkedPills<ShownPills>?
     private var pendingUndoReaction: (eventId: String?, messageId: String, reactionId: String, emojiType: String)?
     private var lastPredictionAtByChat: [String: Date] = [:]
     private var lastLatencyMs: Int?
@@ -284,7 +296,7 @@ final class PredictionCoordinator {
     }
 
     func stop() {
-        debounceTask?.cancel()
+        cancelDebounce()
         predictionTask?.cancel()
         fastReactionTask?.cancel()
         fastReactionTask = nil
@@ -594,6 +606,10 @@ final class PredictionCoordinator {
             }
             return
         }
+        if !snap.draftText.isEmpty {
+            rewriteDraft(snap)
+            return
+        }
         let epoch = conversation.epoch
         Task { [weak self] in
             guard let self else { return }
@@ -675,6 +691,7 @@ final class PredictionCoordinator {
         case .loadingWithReactions: return "loadingWithReactions"
         case .suggestions: return "suggestions"
         case .continuation: return "continuation"
+        case .draftRewrite: return "draftRewrite"
         case .reactionFeedback: return "reactionFeedback"
         }
     }
@@ -726,6 +743,10 @@ final class PredictionCoordinator {
             self?.acceptContinuation(suffix)
         }
 
+        overlay.onAcceptDraftRewrite = { [weak self] in
+            self?.acceptDraftRewrite()
+        }
+
         overlay.onRefreshRequested = { [weak self] in
             self?.manualTrigger(forceRefresh: true)
         }
@@ -744,8 +765,12 @@ final class PredictionCoordinator {
         }
 
         hotkeys.onAcceptContinuation = { [weak self] in
-            guard let self, let suffix = self.currentContinuation else { return }
-            self.acceptContinuation(suffix)
+            guard let self else { return }
+            if self.draftRewrite != nil {
+                self.acceptDraftRewrite()
+            } else if let suffix = self.currentContinuation {
+                self.acceptContinuation(suffix)
+            }
         }
 
         hotkeys.onManualTrigger = { [weak self] in
@@ -808,21 +833,32 @@ final class PredictionCoordinator {
 
         // If user has typed an unsent draft, switch to typing continuation mode (only if chat is allowed!)
         if !snapshot.draftText.isEmpty {
+            if snapshot.conversationKey == activeChatNameForTrigger {
+                parkPills(for: snapshot)
+            } else if !snapshot.conversationKey.isEmpty {
+                // Coming back to the previous chat must count as a switch, or its pills would stay hidden.
+                activeChatNameForTrigger = ""
+                parkedPills = nil
+            }
             activeImpression = nil
             activeShownEventId = nil
             predictionTask?.cancel()
+            predictionTask = nil
             fastReactionTask?.cancel()
             fastReactionTask = nil
             dualTrackState = DualTrackOverlayState()
             fastReactionContext = nil
-            debounceTask?.cancel()
+            cancelDebounce()
             currentSuggestions = []
             let epoch = conversation.epoch
             if currentContinuation != nil && continuationOrigin != (epoch, snapshot.draftText) {
                 currentContinuation = nil
                 continuationEngine.cancel()
             }
-            if currentContinuation == nil && overlay.isVisible {
+            if let rewrite = draftRewrite, (rewrite.epoch, rewrite.draft) != (epoch, snapshot.draftText) {
+                clearDraftRewrite()
+            }
+            if currentContinuation == nil && draftRewrite == nil && overlay.isVisible {
                 overlay.hide()
                 syncHotkeyState()
             }
@@ -830,18 +866,11 @@ final class PredictionCoordinator {
             Task { [weak self] in
                 guard let self else { return }
                 let isCurrent = { self.conversation.epoch == epoch && self.currentSnapshot?.draftText == snapshot.draftText }
-                let pre = self.isSnapshotPreAllowed(snapshot)
-                let allowed: Bool
-                if pre.allowed {
-                    allowed = true
-                } else if snapshot.isThread, let resolved = self.visibleChatContext, resolved.isThread {
-                    allowed = self.isResolvedContextAllowed(resolved)
-                } else {
-                    allowed = await self.isAllowed(chatName: snapshot.parentChatName.isEmpty ? snapshot.chatName : snapshot.parentChatName)
-                }
+                let allowed = await self.isDraftChatAllowed(snapshot)
                 guard isCurrent() else { return }
                 self.currentChatAllowedState = allowed
                 guard allowed else {
+                    self.clearDraftRewrite()
                     self.continuationEngine.cancel()
                     self.overlay.hide()
                     self.syncHotkeyState()
@@ -849,7 +878,7 @@ final class PredictionCoordinator {
                 }
                 let owner = await self.contextProvider.currentOwnerProfile()
                 self.cachedOwnerProfile = owner
-                guard isCurrent() else { return }
+                guard isCurrent(), self.draftRewrite == nil else { return }
                 let resolved = self.visibleChatContext
                 let recentMsgs = resolved?.messages ?? Self.messagesOnScreen(snapshot)
                 let contPolicy = self.activePolicy.effectivePolicy(
@@ -871,6 +900,7 @@ final class PredictionCoordinator {
                     ) { [weak self] expectedDraft, suffix in
                         guard let self,
                               self.axMonitor.isLarkFrontmost,
+                              self.draftRewrite == nil,
                               let current = self.currentSnapshot,
                               self.conversation.confirms(epoch, snapshot: current),
                               current.draftText == expectedDraft else {
@@ -891,8 +921,9 @@ final class PredictionCoordinator {
         }
 
         // Draft cleared -> clear continuation state
-        if currentContinuation != nil {
+        if currentContinuation != nil || draftRewrite != nil {
             currentContinuation = nil
+            clearDraftRewrite()
             continuationEngine.cancel()
             overlay.hide()
             syncHotkeyState()
@@ -912,6 +943,7 @@ final class PredictionCoordinator {
             lastThreadVisibleMessages = []
         }
         if isChatSwitch {
+            parkedPills = nil
             selfMessageGate.noteChatEntered(activeTriggerKey)
             activeChatNameForTrigger = activeTriggerKey
             activeTriggerWasThread = snapshot.isThread
@@ -926,7 +958,7 @@ final class PredictionCoordinator {
             fastReactionTask = nil
             dualTrackState = DualTrackOverlayState()
             fastReactionContext = nil
-            debounceTask?.cancel()
+            cancelDebounce()
             reactionFeedbackTask?.cancel()
             reactionFeedbackTask = nil
             pendingUndoReaction = nil
@@ -944,7 +976,11 @@ final class PredictionCoordinator {
             return
         }
 
-        guard snapshot.contentFingerprint != lastTriggeredFingerprint else { return }
+        guard snapshot.contentFingerprint != lastTriggeredFingerprint else {
+            returnParkedPills()
+            return
+        }
+        parkedPills = nil
 
         if recentSelfSendGuard.matchesJustSentTail(
             chatKey: activeTriggerKey,
@@ -977,11 +1013,62 @@ final class PredictionCoordinator {
             isPredictionInFlight: predictionTask != nil
         )
         let debounceNs = UInt64(max(0, debounceMs)) * 1_000_000
-        debounceTask?.cancel()
+        cancelDebounce()
         debounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: debounceNs)
             guard !Task.isCancelled, let self else { return }
+            self.debounceTask = nil
             self.triggerPrediction(for: snapshot, manual: false, forceRefresh: false, isChatSwitch: false)
+        }
+    }
+
+    private func cancelDebounce() {
+        debounceTask?.cancel()
+        debounceTask = nil
+    }
+
+    private func parkPills(for snapshot: AXChatSnapshot) {
+        if predictionTask != nil || debounceTask != nil {
+            // Any pills still on screen may answer an older message, so predict again instead of keeping them.
+            parkedPills = ParkedPills(.unfinished, epoch: conversation.epoch, fingerprint: lastTriggeredFingerprint)
+        } else if case .suggestions(let items, let reactions, let usedVisual, _, let ask) = overlay.displayState {
+            parkedPills = ParkedPills(.shown(ShownPills(
+                displayState: .suggestions(items, reactions: reactions, usedVisual: usedVisual, ask: ask),
+                suggestions: currentSuggestions,
+                reactions: currentReactions,
+                reactionTargetMessageId: currentReactionTargetMessageId,
+                eventId: activeShownEventId,
+                impression: activeImpression
+            )), epoch: suggestionsEpoch, fingerprint: lastTriggeredFingerprint)
+        } else if fastReactionTask != nil {
+            parkedPills = ParkedPills(.unfinished, epoch: conversation.epoch, fingerprint: lastTriggeredFingerprint)
+        }
+    }
+
+    /// Waits a moment first: after a click on Feishu's send button the draft clears slightly before the sent message shows up.
+    private func returnParkedPills() {
+        guard parkedPills != nil else { return }
+        cancelDebounce()
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.debounceTask = nil
+            guard let parked = self.parkedPills, let snapshot = self.currentSnapshot, self.axMonitor.isLarkFrontmost else { return }
+            self.parkedPills = nil
+            guard parked.canReturn(epoch: self.conversation.epoch, snapshot: snapshot, lastReturnAt: self.hotkeys.lastPlainReturnAt) else { return }
+            switch parked.content {
+            case .unfinished:
+                self.triggerPrediction(for: snapshot, manual: false, forceRefresh: false)
+            case .shown(let pills):
+                self.currentSuggestions = pills.suggestions
+                self.currentReactions = pills.reactions
+                self.currentReactionTargetMessageId = pills.reactionTargetMessageId
+                self.activeShownEventId = pills.eventId
+                self.activeImpression = pills.impression
+                self.overlay.show(pills.displayState, windowFrameCG: snapshot.windowFrameCG, inputBoxFrameCG: snapshot.inputBoxFrameCG)
+                self.syncHotkeyState()
+                AppLog.info("Overlay show state=suggestions source=parked")
+            }
         }
     }
 
@@ -1021,12 +1108,13 @@ final class PredictionCoordinator {
         let gen = predictionGeneration
         predictionTask?.cancel()
         // A pending automatic run would cancel the prediction the user asked for.
-        if manual { debounceTask?.cancel() }
+        if manual { cancelDebounce() }
         fastReactionTask?.cancel()
         fastReactionTask = nil
         dualTrackState = DualTrackOverlayState()
         fastReactionContext = nil
         currentContinuation = nil
+        clearDraftRewrite()
 
         let preCheck = isSnapshotPreAllowed(snapshot)
         let syncPreAllowed = preCheck.allowed
@@ -1081,7 +1169,8 @@ final class PredictionCoordinator {
                 threadId: swr.threadId
             )
             overlay.show(
-                .suggestions(swr.suggestions, reactions: swrReactions, usedVisual: swr.usedVisualContext),
+                .suggestions(swr.suggestions, reactions: swrReactions, usedVisual: swr.usedVisualContext,
+                             ask: config.askLineEnabled ? swr.ask : nil),
                 windowFrameCG: axMonitor.latestWindowFrameCG.width > 50 ? axMonitor.latestWindowFrameCG : snapshot.windowFrameCG,
                 inputBoxFrameCG: axMonitor.latestInputFrameCG ?? snapshot.inputBoxFrameCG
             )
@@ -1264,6 +1353,7 @@ final class PredictionCoordinator {
                     suggestions: swr.suggestions,
                     reactions: swr.reactions,
                     usedVisualContext: swr.usedVisualContext,
+                    ask: swr.ask,
                     chatId: resolved.chatId,
                     chatType: resolved.chatType,
                     lastMessageId: resolved.lastMessageId,
@@ -1292,6 +1382,7 @@ final class PredictionCoordinator {
                         suggestions: hit.suggestions,
                         reactions: hit.reactions,
                         usedVisualContext: hit.usedVisualContext,
+                        ask: hit.ask,
                         chatId: resolved.chatId,
                         chatType: resolved.chatType,
                         lastMessageId: resolved.lastMessageId,
@@ -1312,7 +1403,8 @@ final class PredictionCoordinator {
                     modelName: self.config.model
                 )
                 self.overlay.show(
-                    .suggestions(hit.suggestions, reactions: filteredReactions, usedVisual: hit.usedVisualContext),
+                    .suggestions(hit.suggestions, reactions: filteredReactions, usedVisual: hit.usedVisualContext,
+                                 ask: self.config.askLineEnabled ? hit.ask : nil),
                     windowFrameCG: self.axMonitor.latestWindowFrameCG.width > 50 ? self.axMonitor.latestWindowFrameCG : snapshot.windowFrameCG,
                     inputBoxFrameCG: self.axMonitor.latestInputFrameCG ?? snapshot.inputBoxFrameCG
                 )
@@ -1340,13 +1432,26 @@ final class PredictionCoordinator {
                 return
             }
 
-            if swrHit == nil {
+            let owner = await self.contextProvider.currentOwnerProfile()
+            self.cachedOwnerProfile = owner
+            guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
+
+            let skipsText = !manual && NoReplyNeeded.applies(to: resolved.messages, owner: owner)
+            if skipsText {
+                self.telemetryStore.recordGate(policyVersion: effectivePolicy.policyVersion, chatId: resolved.chatId, reason: .noReplyNeeded)
+                AppLog.info("Text track skipped reason=noReplyNeeded")
+            }
+
+            if swrHit == nil || skipsText {
                 self.activeShownEventId = nil
                 self.activeImpression = (key, resolved.chatId, effectivePolicy)
                 self.currentSuggestions = []
                 self.currentReactions = []
             }
-            if swrHit == nil && self.overlay.displayState != .loading {
+            if skipsText {
+                self.overlay.hide()
+                self.syncHotkeyState()
+            } else if swrHit == nil && self.overlay.displayState != .loading {
                 self.overlay.show(
                     .loading,
                     windowFrameCG: self.axMonitor.latestWindowFrameCG.width > 50 ? self.axMonitor.latestWindowFrameCG : snapshot.windowFrameCG,
@@ -1400,7 +1505,7 @@ final class PredictionCoordinator {
             case .onMiss:
                 shouldCaptureVisual = self.config.visualFallbackEnabled && resolved.shouldAttachVisualFallback
             }
-            if shouldCaptureVisual {
+            if shouldCaptureVisual && !skipsText {
                 if let specTask = specVisualTask {
                     let specRes = await specTask.value
                     visualJPEG = specRes.0
@@ -1434,16 +1539,14 @@ final class PredictionCoordinator {
                 return
             }
 
-            let owner = await self.contextProvider.currentOwnerProfile()
-            self.cachedOwnerProfile = owner
-            guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
-
+            let wantsAsk = self.config.askLineEnabled && AskLine.isWorthAsking(messages: resolved.messages, owner: owner)
             let systemPrompt = PromptBuilder.buildReplySystemInstruction(
                 owner: owner,
                 styleSamples: self.config.styleSamples,
                 policy: effectivePolicy,
                 chatType: resolved.chatType,
-                includeReactions: false
+                includeReactions: false,
+                includeAsk: wantsAsk
             )
             let userPrompt = PromptBuilder.buildReplyUserPrompt(
                 chatName: resolved.chatName,
@@ -1451,7 +1554,8 @@ final class PredictionCoordinator {
                 axVisibleFallback: snapshot.visibleMessages,
                 hasVisualAttachment: visualJPEG != nil,
                 isLastMessageFromSelf: resolved.isLastMessageFromSelf,
-                isThread: resolved.isThread
+                isThread: resolved.isThread,
+                owner: owner
             )
 
             // Completely decoupled dual-track concurrency:
@@ -1468,8 +1572,12 @@ final class PredictionCoordinator {
                 text: swrHit != nil ? .ready(swrHit!.suggestions, usedVisual: swrHit!.usedVisualContext) : .loading,
                 reaction: shouldRunReactions
                     ? .loading
-                    : (swrHit != nil ? .ready(self.currentReactions) : .disabled)
+                    : (swrHit != nil ? .ready(self.currentReactions) : .disabled),
+                ask: self.config.askLineEnabled ? swrHit?.ask : nil
             )
+            if skipsText {
+                self.dualTrackState = DualTrackOverlayState(reaction: shouldRunReactions ? .loading : .disabled)
+            }
             self.dualTrackImpressionNotedGen = (swrHit != nil) ? gen : 0
 
             if shouldRunReactions {
@@ -1512,7 +1620,8 @@ final class PredictionCoordinator {
                                 chatName: resolved.chatName,
                                 messages: resolved.messages,
                                 axVisibleFallback: snapshot.visibleMessages,
-                                isThread: resolved.isThread
+                                isThread: resolved.isThread,
+                                owner: owner
                             )
                             var allowedPool = FeishuReactionCatalog.curatedSpecs(forChatType: resolved.chatType).map(\.emojiType)
                             for existing in resolved.messages.last?.reactions ?? [] {
@@ -1586,8 +1695,8 @@ final class PredictionCoordinator {
                                 self.dualTrackImpressionNotedGen = gen
                                 self.noteShown(key, chatId: resolved.chatId, chatType: resolved.chatType, policy: effectivePolicy, manual: manual)
                             }
-                            if self.dualTrackState.text == .failed {
-                                // Track A already failed while Track B succeeded -> materialize reaction-only telemetry immediately.
+                            if self.dualTrackState.text == .failed || self.dualTrackState.text == .idle {
+                                // Track A failed or was skipped while Track B succeeded -> materialize reaction-only telemetry immediately.
                                 let rxTimings = PredictionStageTimings(
                                     contextMs: contextMs,
                                     visualMs: visualMs,
@@ -1642,8 +1751,13 @@ final class PredictionCoordinator {
                 }
             }
 
+            if skipsText {
+                self.predictionTask = nil
+                return
+            }
+
             do {
-                let result: (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], metrics: PredictionMetrics)
+                let result: (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], ask: String?, metrics: PredictionMetrics)
                 switch provider {
                 case .openRouter:
                     result = try await self.openRouter.predictReplies(
@@ -1653,7 +1767,8 @@ final class PredictionCoordinator {
                         reasoningEffort: self.config.openRouterReasoningEffort,
                         systemInstruction: systemPrompt,
                         userPrompt: userPrompt,
-                        jpegImageData: visualJPEG
+                        jpegImageData: visualJPEG,
+                        includeAsk: wantsAsk
                     )
                 case .gemini:
                     result = try await self.gemini.predictReplies(
@@ -1661,7 +1776,8 @@ final class PredictionCoordinator {
                         model: self.config.model,
                         systemInstruction: systemPrompt,
                         userPrompt: userPrompt,
-                        jpegImageData: visualJPEG
+                        jpegImageData: visualJPEG,
+                        includeAsk: wantsAsk
                     )
                 }
                 guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
@@ -1696,11 +1812,13 @@ final class PredictionCoordinator {
                 let readyReactions = self.dualTrackState.reactions
                 self.currentSuggestions = finalSuggestions
                 self.dualTrackState.text = .ready(finalSuggestions, usedVisual: visualJPEG != nil)
+                self.dualTrackState.ask = result.ask
                 self.cache.set(
                     cacheKey,
                     suggestions: finalSuggestions,
                     reactions: readyReactions,
-                    usedVisualContext: visualJPEG != nil
+                    usedVisualContext: visualJPEG != nil,
+                    ask: result.ask
                 )
                 if !resolved.isLastMessageFromSelf {
                     self.cache.setByFingerprint(
@@ -1708,6 +1826,7 @@ final class PredictionCoordinator {
                         suggestions: finalSuggestions,
                         reactions: readyReactions,
                         usedVisualContext: visualJPEG != nil,
+                        ask: result.ask,
                         chatId: resolved.chatId,
                         chatType: resolved.chatType,
                         lastMessageId: resolved.lastMessageId,
@@ -1777,10 +1896,12 @@ final class PredictionCoordinator {
     /// Predicts for the latest message once the cooldown ends. Uses `debounceTask`, so newer messages, typing,
     /// Return, dismissing and chat switches all replace or cancel it.
     private func retryAfterCooldown(_ remaining: TimeInterval) {
-        debounceTask?.cancel()
+        cancelDebounce()
         debounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64((max(0, remaining) + 0.05) * 1_000_000_000))
-            guard !Task.isCancelled, let self, let snapshot = self.currentSnapshot, !snapshot.chatName.isEmpty else { return }
+            guard !Task.isCancelled, let self else { return }
+            self.debounceTask = nil
+            guard let snapshot = self.currentSnapshot, !snapshot.chatName.isEmpty else { return }
             self.triggerPrediction(for: snapshot, manual: false, forceRefresh: false)
         }
     }
@@ -1910,7 +2031,7 @@ final class PredictionCoordinator {
         fastReactionTask?.cancel()
         fastReactionTask = nil
         dualTrackState = DualTrackOverlayState()
-        debounceTask?.cancel()
+        cancelDebounce()
         reactionFeedbackTask?.cancel()
         reactionFeedbackTask = nil
         pendingUndoReaction = nil
@@ -2178,6 +2299,130 @@ final class PredictionCoordinator {
         syncHotkeyState()
     }
 
+    private func isDraftChatAllowed(_ snapshot: AXChatSnapshot) async -> Bool {
+        if isSnapshotPreAllowed(snapshot).allowed { return true }
+        if snapshot.isThread, let resolved = visibleChatContext, resolved.isThread {
+            return isResolvedContextAllowed(resolved)
+        }
+        return await isAllowed(chatName: snapshot.parentChatName.isEmpty ? snapshot.chatName : snapshot.parentChatName)
+    }
+
+    /// Turns the keywords in the input box into one sentence. The draft only changes after the user accepts it.
+    private func rewriteDraft(_ snapshot: AXChatSnapshot) {
+        let epoch = conversation.epoch
+        let draft = snapshot.draftText
+        continuationEngine.cancel()
+        currentContinuation = nil
+        clearDraftRewrite()
+        draftRewrite = (epoch, draft, nil)
+        draftRewriteTask = Task { [weak self] in
+            guard let self else { return }
+            let isCurrent = { !Task.isCancelled && self.axMonitor.isLarkFrontmost && self.draftRewrite.map { $0.epoch == epoch && $0.draft == draft } ?? false }
+            let allowed = await self.isDraftChatAllowed(snapshot)
+            guard isCurrent() else { return }
+            guard allowed else {
+                AppLog.info("Skipped draft rewrite: chat not allowed by whitelist/mute policy")
+                self.clearDraftRewrite()
+                self.overlay.hide()
+                self.syncHotkeyState()
+                return
+            }
+            if let refusal = DraftComposer.refusal(draft: draft, hasRichContent: self.axMonitor.inputHasRichContent()) {
+                await self.showDraftRewriteNote(refusal, snapshot: snapshot)
+                return
+            }
+            self.showDraftRewrite(.working, snapshot: snapshot)
+            do {
+                let raw = try await self.requestSentence(for: snapshot)
+                guard isCurrent() else { return }
+                guard let sentence = DraftComposer.clean(raw, draft: draft) else {
+                    await self.showDraftRewriteNote("没看懂这几个词，换个说法试试", snapshot: snapshot)
+                    return
+                }
+                self.draftRewrite = (epoch, draft, sentence)
+                self.showDraftRewrite(.ready(sentence), snapshot: snapshot)
+                AppLog.info("Draft rewrite ready draftLen=\(draft.count) sentenceLen=\(sentence.count)")
+            } catch {
+                guard isCurrent(), !CancellationCheck.isCancelled(error) else { return }
+                AppLog.error("Draft rewrite failed: \(error.localizedDescription)")
+                await self.showDraftRewriteNote("这次没写出来，再按一次 ⌃⌥P 试试", snapshot: snapshot)
+            }
+        }
+    }
+
+    private func requestSentence(for snapshot: AXChatSnapshot) async throws -> String {
+        if config.mockMode { return "\(snapshot.draftText)，你看行吗" }
+        let owner = await contextProvider.currentOwnerProfile()
+        let resolved = visibleChatContext
+        let policy = activePolicy.effectivePolicy(
+            forChatId: resolved?.chatId ?? "",
+            chatName: snapshot.parentChatName.isEmpty ? snapshot.chatName : snapshot.parentChatName
+        )
+        let system = PromptBuilder.buildSentenceSystemInstruction(
+            owner: owner, styleSamples: config.styleSamples + policy.extraStyleSamples, chatToneNote: policy.chatToneNote)
+        let prompt = PromptBuilder.buildSentenceUserPrompt(
+            chatName: snapshot.chatName, messages: resolved?.messages ?? Self.messagesOnScreen(snapshot),
+            draftText: snapshot.draftText, owner: owner)
+        switch config.mainModelProvider {
+        case .openRouter:
+            let key = try keychain.loadSecret(service: config.openRouterKeychainService, account: config.openRouterKeychainAccount)
+            return try await openRouter.predictDraftText(
+                task: .sentence, apiKey: key, baseURL: config.openRouterBaseURL, model: config.normalizedOpenRouterModelId,
+                systemInstruction: system, userPrompt: prompt).text
+        case .gemini:
+            let key = try keychain.loadSecret(service: config.keychainService, account: config.keychainAccount)
+            return try await gemini.predictDraftText(
+                task: .sentence, apiKey: key, model: config.model, systemInstruction: system, userPrompt: prompt).text
+        }
+    }
+
+    private func showDraftRewrite(_ state: DraftRewriteState, snapshot: AXChatSnapshot) {
+        overlay.show(.draftRewrite(state), windowFrameCG: snapshot.windowFrameCG, inputBoxFrameCG: snapshot.inputBoxFrameCG)
+        syncHotkeyState()
+    }
+
+    private func showDraftRewriteNote(_ note: String, snapshot: AXChatSnapshot) async {
+        showDraftRewrite(.note(note), snapshot: snapshot)
+        try? await Task.sleep(nanoseconds: 2_400_000_000)
+        guard !Task.isCancelled else { return }
+        clearDraftRewrite()
+        overlay.hide()
+        syncHotkeyState()
+    }
+
+    private func clearDraftRewrite() {
+        draftRewriteTask?.cancel()
+        draftRewriteTask = nil
+        draftRewrite = nil
+    }
+
+    private func acceptDraftRewrite() {
+        guard let rewrite = draftRewrite, let sentence = rewrite.sentence else { return }
+        let isTargetCurrent = { [weak self] in
+            guard let self else { return false }
+            return self.isStillShowing(epoch: rewrite.epoch) && self.currentSnapshot?.draftText == rewrite.draft
+        }
+        guard isTargetCurrent() else {
+            AppLog.info("Draft rewrite skipped: draft or conversation changed since it was shown")
+            return
+        }
+        // Safety redline: replaces the draft only; sending stays with the user.
+        paster.paste(
+            text: sentence,
+            intoLarkPid: axMonitor.currentLarkPid,
+            inputElement: axMonitor.latestInputElement,
+            inputBoxFrameCG: axMonitor.latestInputFrameCG,
+            sendEnterAfterPaste: false,
+            preserveCaret: true,
+            replacingDraft: rewrite.draft,
+            isTargetCurrent: isTargetCurrent,
+            onPasted: { [weak self] in self?.continuationEngine.noteFinishedDraft(sentence) }
+        )
+        clearDraftRewrite()
+        overlay.hide()
+        syncHotkeyState()
+    }
+
     private func handleLarkEnterPressed() {
         let snap = currentSnapshot
         let trimmedDraft = snap?.draftText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2196,7 +2441,8 @@ final class PredictionCoordinator {
         }
         continuationEngine.cancel()
         currentContinuation = nil
-        debounceTask?.cancel()
+        clearDraftRewrite()
+        cancelDebounce()
         if reactionFeedbackTask == nil && (overlay.isVisible || predictionTask != nil || fastReactionTask != nil) {
             predictionGeneration &+= 1
             predictionTask?.cancel()
@@ -2248,8 +2494,9 @@ final class PredictionCoordinator {
             activeShownEventId = nil
         }
         finishImpression(.dismissed)
-        debounceTask?.cancel()
+        cancelDebounce()
         predictionTask?.cancel()
+        predictionTask = nil
         fastReactionTask?.cancel()
         fastReactionTask = nil
         dualTrackState = DualTrackOverlayState()
@@ -2262,15 +2509,17 @@ final class PredictionCoordinator {
         currentReactions = []
         currentReactionTargetMessageId = ""
         currentContinuation = nil
+        clearDraftRewrite()
         overlay.hide()
         syncHotkeyState()
     }
 
     private func cancelAllAndHide() {
         predictionGeneration &+= 1
-        debounceTask?.cancel()
+        cancelDebounce()
         predictionTask?.cancel()
         predictionTask = nil
+        parkedPills = nil
         fastReactionTask?.cancel()
         fastReactionTask = nil
         dualTrackState = DualTrackOverlayState()
@@ -2290,6 +2539,7 @@ final class PredictionCoordinator {
         currentReactions = []
         currentReactionTargetMessageId = ""
         currentContinuation = nil
+        clearDraftRewrite()
         overlay.hide()
         syncHotkeyState()
     }
@@ -2756,7 +3006,7 @@ final class PredictionCoordinator {
             isLarkFrontmost: axMonitor.isLarkFrontmost,
             isOverlayVisible: overlay.isVisible,
             suggestionCount: currentSuggestions.count,
-            isContinuationVisible: currentContinuation != nil
+            isContinuationVisible: currentContinuation != nil || draftRewrite?.sentence != nil
         )
     }
 }

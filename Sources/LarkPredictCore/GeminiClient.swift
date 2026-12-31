@@ -72,7 +72,8 @@ public final class GeminiClient: @unchecked Sendable {
         systemInstruction: String,
         userPrompt: String,
         jpegImageData: Data?,
-        includeReactions: Bool = false
+        includeReactions: Bool = false,
+        includeAsk: Bool = false
     ) throws -> Data {
         var userParts: [[String: Any]] = [["text": userPrompt]]
         if let jpegImageData, !jpegImageData.isEmpty {
@@ -114,6 +115,10 @@ public final class GeminiClient: @unchecked Sendable {
                 ],
             ]
             schemaRequired.append("reactions")
+        }
+        if includeAsk {
+            schemaProperties["ask"] = ["type": "STRING"]
+            schemaRequired.append("ask")
         }
 
         let payload: [String: Any] = [
@@ -191,7 +196,8 @@ public final class GeminiClient: @unchecked Sendable {
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
-    public static func buildContinuationRequestBody(
+    public static func buildDraftTextRequestBody(
+        task: DraftTextTask = .continuation,
         model: String,
         systemInstruction: String,
         userPrompt: String
@@ -215,9 +221,9 @@ public final class GeminiClient: @unchecked Sendable {
                 "responseSchema": [
                     "type": "OBJECT",
                     "properties": [
-                        "continuation": ["type": "STRING"],
+                        task.rawValue: ["type": "STRING"],
                     ],
-                    "required": ["continuation"],
+                    "required": [task.rawValue],
                 ],
             ],
         ]
@@ -229,8 +235,9 @@ public final class GeminiClient: @unchecked Sendable {
         model: String,
         systemInstruction: String,
         userPrompt: String,
-        jpegImageData: Data? = nil
-    ) async throws -> (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], metrics: PredictionMetrics) {
+        jpegImageData: Data? = nil,
+        includeAsk: Bool = false
+    ) async throws -> (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], ask: String?, metrics: PredictionMetrics) {
         guard let url = Self.endpointURL(for: model) else {
             throw GeminiClientError.invalidEndpoint
         }
@@ -238,7 +245,8 @@ public final class GeminiClient: @unchecked Sendable {
             model: model,
             systemInstruction: systemInstruction,
             userPrompt: userPrompt,
-            jpegImageData: jpegImageData
+            jpegImageData: jpegImageData,
+            includeAsk: includeAsk
         )
 
         let started = ContinuousClock.now
@@ -258,7 +266,7 @@ public final class GeminiClient: @unchecked Sendable {
             usedVisualContext: jpegImageData != nil
         )
         AppLog.info("Gemini reply model=\(metrics.model) level=\(metrics.thinkingLevel) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms reactions=\(parsed.reactions.count) visual=\(metrics.usedVisualContext) tokens(p=\(metrics.promptTokens),t=\(metrics.thoughtsTokens),c=\(metrics.candidateTokens))")
-        return (parsed.suggestions, parsed.reactions, metrics)
+        return (parsed.suggestions, parsed.reactions, includeAsk ? parsed.ask : nil, metrics)
     }
 
     public func predictReactions(
@@ -298,16 +306,18 @@ public final class GeminiClient: @unchecked Sendable {
         return (parsed.reactions, metrics)
     }
 
-    public func predictContinuation(
+    public func predictDraftText(
+        task: DraftTextTask = .continuation,
         apiKey: String,
         model: String,
         systemInstruction: String,
         userPrompt: String
-    ) async throws -> (continuation: String, metrics: PredictionMetrics) {
+    ) async throws -> (text: String, metrics: PredictionMetrics) {
         guard let url = Self.endpointURL(for: model) else {
             throw GeminiClientError.invalidEndpoint
         }
-        let bodyData = try Self.buildContinuationRequestBody(
+        let bodyData = try Self.buildDraftTextRequestBody(
+            task: task,
             model: model,
             systemInstruction: systemInstruction,
             userPrompt: userPrompt
@@ -318,7 +328,7 @@ public final class GeminiClient: @unchecked Sendable {
         let elapsedMs = Int(started.duration(to: .now).components.seconds * 1000)
             + Int(started.duration(to: .now).components.attoseconds / 1_000_000_000_000_000)
 
-        let parsed = try Self.parseContinuationEnvelope(from: data)
+        let parsed = try Self.parseDraftTextEnvelope(from: data, task: task)
         let metrics = PredictionMetrics(
             model: model,
             thinkingLevel: Self.thinkingLevel(for: model),
@@ -329,8 +339,8 @@ public final class GeminiClient: @unchecked Sendable {
             candidateTokens: parsed.candidateTokens,
             usedVisualContext: false
         )
-        AppLog.info("Gemini continuation model=\(metrics.model) level=\(metrics.thinkingLevel) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms")
-        return (parsed.continuation, metrics)
+        AppLog.info("Gemini \(task.rawValue) model=\(metrics.model) level=\(metrics.thinkingLevel) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms")
+        return (parsed.text, metrics)
     }
 
     public static func buildStrategyDiagnosisRequestBody(
@@ -579,12 +589,9 @@ public final class GeminiClient: @unchecked Sendable {
         inputLines.append("近期对话记录（按时间正序）：")
 
         if !messages.isEmpty {
-            for msg in messages.suffix(8) {
-                let sender = msg.senderName.isEmpty ? "成员" : msg.senderName
-                let body = msg.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                let clipped = body.count > 220 ? String(body.prefix(220)) + "…" : body
-                inputLines.append("[\(sender)]: \(clipped.isEmpty ? "[\(msg.msgType)]" : clipped)")
-            }
+            let transcript = PromptTranscript(owner: owner, now: Date(), timeZone: .current)
+            inputLines.append(contentsOf: transcript.lines(messages.suffix(8), olderLimit: 220, newestLimit: 600))
+            inputLines.append(PromptTranscript.selfMarkNote)
             if let lastRx = messages.last?.reactions, !lastRx.isEmpty {
                 let summary = lastRx.map { rx in
                     let selfTag = rx.includesSelf ? "(我已点)" : ""
@@ -1024,6 +1031,7 @@ public final class GeminiClient: @unchecked Sendable {
         }
         let suggestions: [Item]
         let reactions: [ReactionItem]?
+        let ask: String?
     }
 
     private struct RawReactionsOnlyJSON: Decodable {
@@ -1059,10 +1067,6 @@ public final class GeminiClient: @unchecked Sendable {
         return (reactions, promptTokens, thoughtsTokens, candidateTokens)
     }
 
-    private struct RawContinuationJSON: Decodable {
-        let continuation: String
-    }
-
     public static func parseSuggestionsEnvelope(from data: Data) throws -> (
         suggestions: [ReplySuggestion],
         promptTokens: Int,
@@ -1076,6 +1080,7 @@ public final class GeminiClient: @unchecked Sendable {
     public static func parseReplyAndReactionsEnvelope(from data: Data) throws -> (
         suggestions: [ReplySuggestion],
         reactions: [ReactionSuggestion],
+        ask: String?,
         promptTokens: Int,
         thoughtsTokens: Int,
         candidateTokens: Int
@@ -1109,11 +1114,11 @@ public final class GeminiClient: @unchecked Sendable {
             if reactions.count >= 3 { break }
         }
 
-        return (cleaned, reactions, promptTokens, thoughtsTokens, candidateTokens)
+        return (cleaned, reactions, AskLine.clean(decoded.ask), promptTokens, thoughtsTokens, candidateTokens)
     }
 
-    public static func parseContinuationEnvelope(from data: Data) throws -> (
-        continuation: String,
+    public static func parseDraftTextEnvelope(from data: Data, task: DraftTextTask = .continuation) throws -> (
+        text: String,
         promptTokens: Int,
         thoughtsTokens: Int,
         candidateTokens: Int
@@ -1121,13 +1126,14 @@ public final class GeminiClient: @unchecked Sendable {
         let (text, promptTokens, thoughtsTokens, candidateTokens) = try extractFirstTextPart(from: data)
         let cleanedText = stripMarkdownCodeFences(text)
         guard let innerData = cleanedText.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(RawContinuationJSON.self, from: innerData) else {
+              let decoded = try? JSONSerialization.jsonObject(with: innerData) as? [String: Any],
+              let draftText = decoded[task.rawValue] as? String else {
             if extractFinishReason(from: data) == "MAX_TOKENS" {
                 throw GeminiClientError.truncatedMaxTokens
             }
             throw GeminiClientError.malformedJSON
         }
-        return (decoded.continuation.trimmingCharacters(in: .newlines), promptTokens, thoughtsTokens, candidateTokens)
+        return (draftText.trimmingCharacters(in: .newlines), promptTokens, thoughtsTokens, candidateTokens)
     }
 
     public static func parseStrategyDiagnosisEnvelope(from data: Data) throws -> (

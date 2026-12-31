@@ -46,6 +46,7 @@ final class ClipboardPaster {
     /// `isTargetCurrent` is asked right before ⌘V and right before Return, because the user can switch chats in between;
     /// `onPasted` only runs once ⌘V was really posted.
     /// When `preserveCaret` is `true` (used for Tab typing continuation), NEVER clicks inside the input box so the caret stays at the draft tail.
+    /// `replacingDraft` selects everything in the input box first, so the paste replaces that draft and ⌘Z brings it back.
     func paste(
         text: String,
         intoLarkPid pid: pid_t?,
@@ -53,6 +54,7 @@ final class ClipboardPaster {
         inputBoxFrameCG: CGRect?,
         sendEnterAfterPaste: Bool = false,
         preserveCaret: Bool = false,
+        replacingDraft: String? = nil,
         chatName: String = "",
         isTargetCurrent: @escaping () -> Bool,
         onPasted: (() -> Void)? = nil,
@@ -77,15 +79,18 @@ final class ClipboardPaster {
         )
         let pasteDelay: TimeInterval = didFocus ? 0.01 : (preserveCaret ? 0.015 : 0.035)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + pasteDelay) { [weak self] in
+        let restoreClipboard = {
+            if NSPasteboard.general.changeCount == writtenChangeCount {
+                snapshot.restore(to: NSPasteboard.general)
+            }
+        }
+        let pasteIfCurrent = { [weak self] in
             guard isTargetCurrent() else {
                 AppLog.info("Adopt paste skipped: target_changed")
-                if NSPasteboard.general.changeCount == writtenChangeCount {
-                    snapshot.restore(to: NSPasteboard.general)
-                }
+                restoreClipboard()
                 return
             }
-            self?.postCommandV()
+            self?.postCommandKey(kVK_ANSI_V)
             onPasted?()
 
             if sendEnterAfterPaste {
@@ -100,14 +105,43 @@ final class ClipboardPaster {
                 )
             }
 
-            let work = DispatchWorkItem {
-                if NSPasteboard.general.changeCount == writtenChangeCount {
-                    snapshot.restore(to: NSPasteboard.general)
-                }
-            }
+            let work = DispatchWorkItem(block: restoreClipboard)
             self?.pendingRestoreWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
         }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + pasteDelay) { [weak self] in
+            guard let replacingDraft else { return pasteIfCurrent() }
+            guard let self, let inputElement, isTargetCurrent(), Self.isFocused(inputElement) else {
+                AppLog.info("Draft replacement skipped: input box not ready")
+                restoreClipboard()
+                return
+            }
+            self.postCommandKey(kVK_ANSI_A)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                guard Self.selectionMatches(inputElement, draft: replacingDraft) else {
+                    AppLog.info("Draft replacement skipped: something else is selected")
+                    restoreClipboard()
+                    return
+                }
+                pasteIfCurrent()
+            }
+        }
+    }
+
+    private static func isFocused(_ element: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, kAXFocusedAttribute as CFString, &value) == .success
+            && (value as? NSNumber)?.boolValue == true
+    }
+
+    /// An empty or missing selection proves nothing, because not every web input reports it.
+    private static func selectionMatches(_ element: AXUIElement, draft: String) -> Bool {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &value) == .success,
+              let selected = value as? String else { return true }
+        let visible = AXTextCleaner.stripInvisible(selected)
+        return visible.isEmpty || visible == draft
     }
 
     private func scheduleGuardedSend(
@@ -182,11 +216,7 @@ final class ClipboardPaster {
         preserveCaret: Bool = false
     ) -> Bool {
         if let el = inputElement {
-            var focusedRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(el, kAXFocusedAttribute as CFString, &focusedRef) == .success,
-               (focusedRef as? NSNumber)?.boolValue == true {
-                return true
-            }
+            if Self.isFocused(el) { return true }
             if AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
                 return true
             }
@@ -220,11 +250,11 @@ final class ClipboardPaster {
         up.post(tap: .cgSessionEventTap)
     }
 
-    private func postCommandV() {
+    private func postCommandKey(_ keyCode: Int) {
         guard let src = CGEventSource(stateID: .hidSystemState) else { return }
-        let keyV = CGKeyCode(kVK_ANSI_V)
-        if let down = CGEvent(keyboardEventSource: src, virtualKey: keyV, keyDown: true),
-           let up = CGEvent(keyboardEventSource: src, virtualKey: keyV, keyDown: false) {
+        let key = CGKeyCode(keyCode)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: true),
+           let up = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false) {
             down.flags = .maskCommand
             up.flags = .maskCommand
             down.post(tap: .cgSessionEventTap)

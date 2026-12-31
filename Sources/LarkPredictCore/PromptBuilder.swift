@@ -18,7 +18,8 @@ public enum PromptBuilder {
         styleSamples: [String],
         policy: EffectiveChatPolicy,
         chatType: String = "group",
-        includeReactions: Bool = false
+        includeReactions: Bool = false,
+        includeAsk: Bool = false
     ) -> String {
         let clampedChars = min(35, max(8, policy.maxReplyChars))
         let intents = policy.intentPresets.isEmpty ? ["确认", "追问", "推进"] : policy.intentPresets
@@ -51,6 +52,9 @@ public enum PromptBuilder {
         ])
         for directive in policy.toneDirectives.prefix(4) {
             parts.append("- 额外策略偏好：\(directive)")
+        }
+        if includeAsk {
+            parts.append("- \(AskLine.promptRule)")
         }
         if includeReactions {
             parts.append(contentsOf: buildReactionRulesLines(policy: policy, chatType: chatType))
@@ -132,19 +136,19 @@ public enum PromptBuilder {
         chatName: String,
         messages: [ChatMessage],
         axVisibleFallback: [String],
-        isThread: Bool = false
+        isThread: Bool = false,
+        owner: OwnerProfile = OwnerProfile(),
+        now: Date = Date(),
+        timeZone: TimeZone = .current
     ) -> String {
+        let transcript = PromptTranscript(owner: owner, now: now, timeZone: timeZone)
         var lines: [String] = []
         let cleanTitle = chatName.isEmpty ? (isThread ? "飞书话题 (Thread)" : "未命名会话") : chatName
         lines.append("当前会话：\(cleanTitle)\(isThread ? " [飞书话题 Thread]" : "")")
         lines.append("近期对话记录（按时间正序）：")
         if !messages.isEmpty {
-            for msg in messages.suffix(8) {
-                let sender = msg.senderName.isEmpty ? "成员" : msg.senderName
-                let body = msg.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                let clipped = body.count > 220 ? String(body.prefix(220)) + "…" : body
-                lines.append("[\(sender)]: \(clipped.isEmpty ? "[\(msg.msgType)]" : clipped)")
-            }
+            lines.append(contentsOf: transcript.lines(messages.suffix(8), olderLimit: 220, newestLimit: 600))
+            lines.append(PromptTranscript.selfMarkNote)
         } else {
             let cleanFallback = AXTextCleaner.filterRealMessageLines(axVisibleFallback, chatName: chatName)
             if !cleanFallback.isEmpty {
@@ -170,8 +174,12 @@ public enum PromptBuilder {
         axVisibleFallback: [String],
         hasVisualAttachment: Bool,
         isLastMessageFromSelf: Bool = false,
-        isThread: Bool = false
+        isThread: Bool = false,
+        owner: OwnerProfile = OwnerProfile(),
+        now: Date = Date(),
+        timeZone: TimeZone = .current
     ) -> String {
+        let transcript = PromptTranscript(owner: owner, now: now, timeZone: timeZone)
         var lines: [String] = []
         let cleanTitle = chatName.isEmpty ? (isThread ? "飞书话题 (Thread)" : "未命名会话") : chatName
         lines.append("当前会话：\(cleanTitle)\(isThread ? " [飞书话题 Thread]" : "")")
@@ -181,24 +189,13 @@ public enum PromptBuilder {
         if hasVisualAttachment {
             lines.append("（附带了当前飞书聊天区底部截图，请结合图中的图片、表格或卡片内容一起理解最新上下文。）")
         }
+        lines.append("\(transcript.currentTimeLine)只用来理解「今天」「明天」「周五前」这类说法，不要在回复里报时。")
         lines.append("")
         lines.append("近期对话记录（按时间正序）：")
 
         if !messages.isEmpty {
-            for msg in messages.suffix(15) {
-                let sender = msg.senderName.isEmpty ? "成员" : msg.senderName
-                let body = msg.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                let clipped: String
-                if body.count > 260 {
-                    // For AX fallback blobs, keep the tail (newest messages) instead of head-truncating old lines
-                    clipped = msg.id.hasPrefix("ax-")
-                        ? "…" + String(body.suffix(260))
-                        : String(body.prefix(260)) + "…"
-                } else {
-                    clipped = body
-                }
-                lines.append("[\(sender)]: \(clipped.isEmpty ? "[\(msg.msgType)]" : clipped)")
-            }
+            lines.append(contentsOf: transcript.lines(messages.suffix(15), olderLimit: 260, newestLimit: 1200))
+            lines.append(PromptTranscript.selfMarkNote)
         } else {
             let cleanFallback = AXTextCleaner.filterRealMessageLines(axVisibleFallback, chatName: chatName)
             if !cleanFallback.isEmpty {
@@ -250,16 +247,17 @@ public enum PromptBuilder {
     public static func buildContinuationUserPrompt(
         chatName: String,
         messages: [ChatMessage],
-        draftText: String
+        draftText: String,
+        owner: OwnerProfile = OwnerProfile(),
+        now: Date = Date(),
+        timeZone: TimeZone = .current
     ) -> String {
-        var lines: [String] = ["会话：\(chatName)"]
+        let transcript = PromptTranscript(owner: owner, now: now, timeZone: timeZone)
+        var lines: [String] = ["会话：\(chatName)", transcript.currentTimeLine]
         if !messages.isEmpty {
             lines.append("最近几句上下文：")
-            for msg in messages.suffix(6) {
-                let sender = msg.senderName.isEmpty ? "成员" : msg.senderName
-                let body = msg.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                lines.append("[\(sender)]: \(String(body.prefix(160)))")
-            }
+            lines.append(contentsOf: transcript.lines(messages.suffix(6), olderLimit: 160, newestLimit: 400))
+            lines.append(PromptTranscript.selfMarkNote)
         }
         lines.append("")
         lines.append("用户已输入的未发送草稿：「\(draftText)」")

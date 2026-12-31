@@ -1,7 +1,7 @@
 import Foundation
 
 public enum GateReason: String, Codable, Sendable {
-    case messageCap, dismissedMessage, quietMode, groupMentionGate, cooldown
+    case messageCap, dismissedMessage, quietMode, groupMentionGate, cooldown, noReplyNeeded
 }
 
 public struct ImpressionGate {

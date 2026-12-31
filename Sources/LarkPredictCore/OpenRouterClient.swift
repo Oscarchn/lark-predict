@@ -92,24 +92,26 @@ public final class OpenRouterClient: @unchecked Sendable {
         useStructuredSchema: Bool = true,
         includeReasoning: Bool = true,
         includeTemperature: Bool = true,
-        includeReactions: Bool = false
+        includeReactions: Bool = false,
+        includeAsk: Bool = false
     ) throws -> Data {
         let modelId = normalizedModelId(model)
         let effort = normalizedReasoningEffort(reasoningEffort)
 
+        let askField = includeAsk ? #","ask":"对方要你做的事，没有就留空""# : ""
         let jsonContract: String
         if includeReactions {
             jsonContract = """
 
             请严格只输出一个合法 JSON 对象（不要 Markdown 代码块、不要额外解释），字段格式如下：
-            {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}],"reactions":[{"emojiType":"OK","label":"收到"}]}
+            {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}],"reactions":[{"emojiType":"OK","label":"收到"}]\(askField)}
             其中 reactions 在无需表情表态时返回空数组 []。
             """
         } else {
             jsonContract = """
 
             请严格只输出一个合法 JSON 对象（不要 Markdown 代码块、不要额外解释），字段格式如下：
-            {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}]}
+            {"suggestions":[{"label":"2到4字意图","text":"简短自然口语回复"}]\(askField)}
             """
         }
         let fullSystemPrompt = systemInstruction + jsonContract
@@ -188,6 +190,10 @@ public final class OpenRouterClient: @unchecked Sendable {
                     ],
                 ]
                 required.append("reactions")
+            }
+            if includeAsk {
+                properties["ask"] = ["type": "string"]
+                required.append("ask")
             }
             payload["response_format"] = [
                 "type": "json_schema",
@@ -271,7 +277,8 @@ public final class OpenRouterClient: @unchecked Sendable {
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
-    public static func buildContinuationRequestBody(
+    public static func buildDraftTextRequestBody(
+        task: DraftTextTask = .continuation,
         model: String,
         systemInstruction: String,
         userPrompt: String,
@@ -280,16 +287,10 @@ public final class OpenRouterClient: @unchecked Sendable {
         includeTemperature: Bool = true
     ) throws -> Data {
         let modelId = normalizedModelId(model)
-        let jsonContract = """
-
-        请严格只输出一个合法 JSON 对象（不要 Markdown 代码块、不要额外解释），格式：
-        {"continuation":"紧接在草稿末尾的简短续写片段"}
-        若无需续写请返回 {"continuation":""}。
-        """
         var payload: [String: Any] = [
             "model": modelId,
             "messages": [
-                ["role": "system", "content": systemInstruction + jsonContract],
+                ["role": "system", "content": systemInstruction + task.openRouterContract],
                 ["role": "user", "content": userPrompt],
             ],
             "max_tokens": 512,
@@ -304,15 +305,15 @@ public final class OpenRouterClient: @unchecked Sendable {
             payload["response_format"] = [
                 "type": "json_schema",
                 "json_schema": [
-                    "name": "lark_typing_continuation",
+                    "name": "lark_typing_\(task.rawValue)",
                     "strict": true,
                     "schema": [
                         "type": "object",
                         "additionalProperties": false,
                         "properties": [
-                            "continuation": ["type": "string"],
+                            task.rawValue: ["type": "string"],
                         ],
-                        "required": ["continuation"],
+                        "required": [task.rawValue],
                     ],
                 ],
             ]
@@ -327,8 +328,9 @@ public final class OpenRouterClient: @unchecked Sendable {
         reasoningEffort: String = "low",
         systemInstruction: String,
         userPrompt: String,
-        jpegImageData: Data? = nil
-    ) async throws -> (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], metrics: PredictionMetrics) {
+        jpegImageData: Data? = nil,
+        includeAsk: Bool = false
+    ) async throws -> (suggestions: [ReplySuggestion], reactions: [ReactionSuggestion], ask: String?, metrics: PredictionMetrics) {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
             throw OpenRouterClientError.missingAPIKey
@@ -358,7 +360,8 @@ public final class OpenRouterClient: @unchecked Sendable {
                 reasoningEffort: effort,
                 useStructuredSchema: useSchema,
                 includeReasoning: includeReasoning,
-                includeTemperature: includeTemp
+                includeTemperature: includeTemp,
+                includeAsk: includeAsk
             )
             do {
                 let (data, code) = try await postWithTransientRetry(url: url, apiKey: trimmedKey, bodyData: bodyData)
@@ -414,7 +417,7 @@ public final class OpenRouterClient: @unchecked Sendable {
             usedVisualContext: attachImage
         )
         AppLog.info("OpenRouter reply model=\(metrics.model) effort=\(effort) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms reactions=\(parsed.reactions.count) visual=\(metrics.usedVisualContext) tokens(p=\(metrics.promptTokens),t=\(metrics.thoughtsTokens),c=\(metrics.candidateTokens))")
-        return (parsed.suggestions, parsed.reactions, metrics)
+        return (parsed.suggestions, parsed.reactions, includeAsk ? parsed.ask : nil, metrics)
     }
 
     public func predictReactions(
@@ -495,13 +498,14 @@ public final class OpenRouterClient: @unchecked Sendable {
         return (parsed.reactions, metrics)
     }
 
-    public func predictContinuation(
+    public func predictDraftText(
+        task: DraftTextTask = .continuation,
         apiKey: String,
         baseURL: String = LarkPredictConfig.defaultOpenRouterBaseURL,
         model: String = LarkPredictConfig.openRouterMuseEmberFreeModel,
         systemInstruction: String,
         userPrompt: String
-    ) async throws -> (continuation: String, metrics: PredictionMetrics) {
+    ) async throws -> (text: String, metrics: PredictionMetrics) {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
             throw OpenRouterClientError.missingAPIKey
@@ -519,7 +523,8 @@ public final class OpenRouterClient: @unchecked Sendable {
         var statusCode = 0
 
         for attempt in 0..<4 {
-            let bodyData = try Self.buildContinuationRequestBody(
+            let bodyData = try Self.buildDraftTextRequestBody(
+                task: task,
                 model: modelId,
                 systemInstruction: systemInstruction,
                 userPrompt: userPrompt,
@@ -556,7 +561,7 @@ public final class OpenRouterClient: @unchecked Sendable {
         let elapsedMs = Int(started.duration(to: .now).components.seconds * 1000)
             + Int(started.duration(to: .now).components.attoseconds / 1_000_000_000_000_000)
 
-        let parsed = try Self.parseChatCompletionsContinuationEnvelope(from: data)
+        let parsed = try Self.parseChatCompletionsDraftTextEnvelope(from: data, task: task)
         let metrics = PredictionMetrics(
             model: modelId,
             thinkingLevel: "MINIMAL",
@@ -567,8 +572,8 @@ public final class OpenRouterClient: @unchecked Sendable {
             candidateTokens: parsed.candidateTokens,
             usedVisualContext: false
         )
-        AppLog.info("OpenRouter continuation model=\(metrics.model) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms")
-        return (parsed.continuation, metrics)
+        AppLog.info("OpenRouter \(task.rawValue) model=\(metrics.model) status=\(metrics.httpStatus) elapsed=\(metrics.elapsedMs)ms")
+        return (parsed.text, metrics)
     }
 
     public func testConnection(
@@ -688,11 +693,13 @@ public final class OpenRouterClient: @unchecked Sendable {
         }
         let suggestions: [Item]
         let reactions: [ReactionItem]?
+        let ask: String?
     }
 
     public static func parseChatCompletionsReplyEnvelope(from data: Data) throws -> (
         suggestions: [ReplySuggestion],
         reactions: [ReactionSuggestion],
+        ask: String?,
         promptTokens: Int,
         thoughtsTokens: Int,
         candidateTokens: Int
@@ -723,7 +730,7 @@ public final class OpenRouterClient: @unchecked Sendable {
             if reactions.count >= 3 { break }
         }
 
-        return (cleaned, reactions, promptTokens, thoughtsTokens, candidateTokens)
+        return (cleaned, reactions, AskLine.clean(decoded.ask), promptTokens, thoughtsTokens, candidateTokens)
     }
 
     private struct RawReactionsOnlyJSON: Decodable {
@@ -756,13 +763,8 @@ public final class OpenRouterClient: @unchecked Sendable {
         return (reactions, promptTokens, thoughtsTokens, candidateTokens)
     }
 
-    private struct RawContinuationJSON: Decodable {
-        let continuation: String?
-        let suffix: String?
-    }
-
-    public static func parseChatCompletionsContinuationEnvelope(from data: Data) throws -> (
-        continuation: String,
+    public static func parseChatCompletionsDraftTextEnvelope(from data: Data, task: DraftTextTask = .continuation) throws -> (
+        text: String,
         promptTokens: Int,
         thoughtsTokens: Int,
         candidateTokens: Int
@@ -770,11 +772,11 @@ public final class OpenRouterClient: @unchecked Sendable {
         let (rawText, promptTokens, thoughtsTokens, candidateTokens) = try extractContentAndUsage(from: data)
         let cleanedText = extractJSONObject(stripMarkdownCodeFences(rawText))
         guard let innerData = cleanedText.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(RawContinuationJSON.self, from: innerData) else {
+              let decoded = try? JSONSerialization.jsonObject(with: innerData) as? [String: Any] else {
             throw OpenRouterClientError.malformedJSON
         }
-        let rawContinuation = decoded.continuation ?? decoded.suffix ?? ""
-        return (rawContinuation.trimmingCharacters(in: .newlines), promptTokens, thoughtsTokens, candidateTokens)
+        let draftText = (decoded[task.rawValue] ?? decoded["suffix"]) as? String ?? ""
+        return (draftText.trimmingCharacters(in: .newlines), promptTokens, thoughtsTokens, candidateTokens)
     }
 
     public static func extractContentAndUsage(from data: Data) throws -> (String, Int, Int, Int) {
