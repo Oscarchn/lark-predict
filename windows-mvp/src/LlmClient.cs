@@ -1690,6 +1690,22 @@ namespace LarkPredictWin
             }
         }
 
+        /// <summary>
+        /// Drops an entry whose missing half was cancelled while loading, so it is not served as a complete result.
+        /// </summary>
+        public void RemoveIfUnfinished(string key, bool textPending, bool reactionsPending)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            lock (_lock)
+            {
+                Entry e;
+                if (!_map.TryGetValue(key, out e)) return;
+                if ((!textPending || e.Suggestions != null) && (!reactionsPending || e.Reactions != null)) return;
+                _map.Remove(key);
+                _order.Remove(key);
+            }
+        }
+
         private void TouchLocked(string key)
         {
             _order.Remove(key);

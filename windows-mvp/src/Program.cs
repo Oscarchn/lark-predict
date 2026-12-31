@@ -663,6 +663,28 @@ namespace LarkPredictWin
                 if (PredictionFlowGuard.DecideResume("fp1", true, "fp2", 5000) != ResumeDecision.None
                     || PredictionFlowGuard.DecideResume(null, true, "", 5000) != ResumeDecision.None)
                     throw new Exception("DecideResume must ignore another message");
+                if (!PredictionFlowGuard.IsFullyShown(true, false) || PredictionFlowGuard.IsFullyShown(true, true) || PredictionFlowGuard.IsFullyShown(false, false))
+                    throw new Exception("IsFullyShown must treat pills with a pending half as unfinished");
+                var halfText = new List<ReplySuggestion> { new ReplySuggestion { Label = "确认", Text = "在的" } };
+                var halfRx = new List<ReactionSuggestion> { new ReactionSuggestion("OK", "收到") };
+                List<ReplySuggestion> gotText;
+                List<ReactionSuggestion> gotRx;
+                bool gotVisual;
+                var halfCache = new PredictionMemoryCache();
+                halfCache.UpdateReactions("rxOnly", halfRx);
+                halfCache.RemoveIfUnfinished("rxOnly", true, false);
+                halfCache.UpdateSuggestions("textOnly", halfText, false);
+                halfCache.RemoveIfUnfinished("textOnly", false, true);
+                if (halfCache.TryGet("rxOnly", out gotText, out gotRx, out gotVisual) || halfCache.TryGet("textOnly", out gotText, out gotRx, out gotVisual))
+                    throw new Exception("RemoveIfUnfinished must drop an entry whose other half was cancelled");
+                halfCache.UpdateSuggestions("noReactions", halfText, false);
+                halfCache.RemoveIfUnfinished("noReactions", false, false);
+                halfCache.UpdateSuggestions("full", halfText, false);
+                halfCache.UpdateReactions("full", halfRx);
+                halfCache.RemoveIfUnfinished("full", true, true);
+                halfCache.RemoveIfUnfinished("missing", true, true);
+                if (!halfCache.TryGet("noReactions", out gotText, out gotRx, out gotVisual) || !halfCache.TryGet("full", out gotText, out gotRx, out gotVisual) || gotRx == null)
+                    throw new Exception("RemoveIfUnfinished must keep finished entries");
                 string longAsk = "开头" + new string('中', 900) + "所以明天能上线吗？";
                 string clippedAsk = PromptText.ClipMiddle(longAsk, 600);
                 if (PromptText.ClipMiddle("短消息", 600) != "短消息"
@@ -823,6 +845,14 @@ namespace LarkPredictWin
             return wasShown ? ResumeDecision.RestoreFromCache : ResumeDecision.PredictAgain;
         }
 
+        /// <summary>
+        /// Text and reactions arrive separately. Pills whose other half is still loading cannot come back from the cache.
+        /// </summary>
+        public static bool IsFullyShown(bool pillsOnScreen, bool tracksPending)
+        {
+            return pillsOnScreen && !tracksPending;
+        }
+
         public static bool ShouldAutoHideForSelfLast(bool manualActive, string manualFp, string snapFp)
         {
             if (manualActive && string.Equals(manualFp ?? "", snapFp ?? "", StringComparison.Ordinal))
@@ -853,9 +883,9 @@ namespace LarkPredictWin
             return callerCancelled && ex is OperationCanceledException;
         }
 
-        public static int CooldownRemainingMs(DateTime lastShownUtc, DateTime nowUtc, double cooldownSeconds, bool isChatSwitch)
+        public static int CooldownRemainingMs(DateTime lastShownUtc, DateTime nowUtc, double cooldownSeconds, bool skipCooldown)
         {
-            if (isChatSwitch) return 0;
+            if (skipCooldown) return 0;
             double totalMs = Math.Max(0, cooldownSeconds * 1000);
             double remaining = totalMs - (nowUtc - lastShownUtc).TotalMilliseconds;
             return (int)Math.Ceiling(Math.Max(0, Math.Min(totalMs, remaining)));
@@ -957,6 +987,8 @@ namespace LarkPredictWin
         private string _shownEventId = "";
         private string _suspendedFingerprint;
         private bool _suspendedWasShown;
+        private bool _suspendedWasPartlyShown;
+        private string _activeCacheKey = "";
         private DateTime _lastDraftSeenUtc = DateTime.MinValue;
         private bool _lastUsedVisual;
         private bool _lastIsMock;
@@ -1771,7 +1803,10 @@ namespace LarkPredictWin
                 case ResumeDecision.PredictAgain:
                     _suspendedFingerprint = null;
                     _lastTriggeredFingerprint = "";
-                    break;
+                    if (!_suspendedWasPartlyShown) break;
+                    // The half already shown started the cooldown; it must not hold up the rest of the same prediction
+                    TriggerPrediction(false, true);
+                    return;
             }
             if (string.Equals(_lastTriggeredFingerprint, snap.ContentFingerprint, StringComparison.Ordinal)) return;
 
@@ -1833,13 +1868,16 @@ namespace LarkPredictWin
             {
                 _suspendedFingerprint = _lastTriggeredFingerprint;
                 _suspendedWasShown = false;
+                _suspendedWasPartlyShown = false;
                 return;
             }
             bool pillsOnScreen = _overlay.IsBarVisible && !_hook.IsContinuationVisible && !_isShowingReactionFeedback
                 && (_dualTrack.HasText || _dualTrack.HasReactions);
-            if (!pillsOnScreen && !HasPendingPredictionTasks()) return;
+            bool tracksPending = HasPendingPredictionTasks();
+            if (!pillsOnScreen && !tracksPending) return;
             _suspendedFingerprint = _currentSuggestionsFingerprint;
-            _suspendedWasShown = pillsOnScreen && !_lastIsMock;
+            _suspendedWasShown = PredictionFlowGuard.IsFullyShown(pillsOnScreen, tracksPending) && !_lastIsMock;
+            _suspendedWasPartlyShown = pillsOnScreen && tracksPending;
         }
 
         // Same impression as before: skips the gates, the shown counters, the cooldown and the model.
@@ -1945,7 +1983,7 @@ namespace LarkPredictWin
             TriggerPrediction(false);
         }
 
-        private void TriggerPrediction(bool isManual, bool isChatSwitch = false)
+        private void TriggerPrediction(bool isManual, bool skipCooldown = false)
         {
             var snap = _latestSnap;
             if (snap == null || string.IsNullOrEmpty(snap.ChatName))
@@ -1998,7 +2036,7 @@ namespace LarkPredictWin
 
                 DateTime lastShown;
                 int cooldownMs = _chatLastShownUtc.TryGetValue(chatKey, out lastShown)
-                    ? PredictionFlowGuard.CooldownRemainingMs(lastShown, DateTime.UtcNow, effPolicy.CooldownSeconds, isChatSwitch)
+                    ? PredictionFlowGuard.CooldownRemainingMs(lastShown, DateTime.UtcNow, effPolicy.CooldownSeconds, skipCooldown)
                     : 0;
                 if (cooldownMs > 0)
                 {
@@ -2083,6 +2121,7 @@ namespace LarkPredictWin
             // Launch TWO completely independent concurrent tracks (Track A = Text, Track B = Reactions).
             // Whichever arrives first renders immediately; neither waits for or cancels the other!
             CancelPendingPrediction();
+            _activeCacheKey = cacheKey;
             int gen = ++_generation;
             _textCts = new CancellationTokenSource();
             _reactionCts = new CancellationTokenSource();
@@ -3082,6 +3121,7 @@ namespace LarkPredictWin
 
         private void CancelPendingPrediction()
         {
+            _cache.RemoveIfUnfinished(_activeCacheKey, _trackAInFlight, _trackBInFlight);
             _generation++;
             _trackAInFlight = false;
             _trackBInFlight = false;
