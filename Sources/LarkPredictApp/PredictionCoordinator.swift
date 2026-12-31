@@ -1343,13 +1343,26 @@ final class PredictionCoordinator {
                 return
             }
 
-            if swrHit == nil {
+            let owner = await self.contextProvider.currentOwnerProfile()
+            self.cachedOwnerProfile = owner
+            guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
+
+            let skipsText = !manual && NoReplyNeeded.applies(to: resolved.messages, owner: owner)
+            if skipsText {
+                self.telemetryStore.recordGate(policyVersion: effectivePolicy.policyVersion, chatId: resolved.chatId, reason: .noReplyNeeded)
+                AppLog.info("Text track skipped reason=noReplyNeeded")
+            }
+
+            if swrHit == nil || skipsText {
                 self.activeShownEventId = nil
                 self.activeImpression = (key, resolved.chatId, effectivePolicy)
                 self.currentSuggestions = []
                 self.currentReactions = []
             }
-            if swrHit == nil && self.overlay.displayState != .loading {
+            if skipsText {
+                self.overlay.hide()
+                self.syncHotkeyState()
+            } else if swrHit == nil && self.overlay.displayState != .loading {
                 self.overlay.show(
                     .loading,
                     windowFrameCG: self.axMonitor.latestWindowFrameCG.width > 50 ? self.axMonitor.latestWindowFrameCG : snapshot.windowFrameCG,
@@ -1403,7 +1416,7 @@ final class PredictionCoordinator {
             case .onMiss:
                 shouldCaptureVisual = self.config.visualFallbackEnabled && resolved.shouldAttachVisualFallback
             }
-            if shouldCaptureVisual {
+            if shouldCaptureVisual && !skipsText {
                 if let specTask = specVisualTask {
                     let specRes = await specTask.value
                     visualJPEG = specRes.0
@@ -1436,10 +1449,6 @@ final class PredictionCoordinator {
                 self.onStateChanged?()
                 return
             }
-
-            let owner = await self.contextProvider.currentOwnerProfile()
-            self.cachedOwnerProfile = owner
-            guard gen == self.predictionGeneration, !Task.isCancelled, self.axMonitor.isLarkFrontmost else { return }
 
             let wantsAsk = self.config.askLineEnabled && AskLine.isWorthAsking(messages: resolved.messages, owner: owner)
             let systemPrompt = PromptBuilder.buildReplySystemInstruction(
@@ -1477,6 +1486,9 @@ final class PredictionCoordinator {
                     : (swrHit != nil ? .ready(self.currentReactions) : .disabled),
                 ask: self.config.askLineEnabled ? swrHit?.ask : nil
             )
+            if skipsText {
+                self.dualTrackState = DualTrackOverlayState(reaction: shouldRunReactions ? .loading : .disabled)
+            }
             self.dualTrackImpressionNotedGen = (swrHit != nil) ? gen : 0
 
             if shouldRunReactions {
@@ -1594,8 +1606,8 @@ final class PredictionCoordinator {
                                 self.dualTrackImpressionNotedGen = gen
                                 self.noteShown(key, chatId: resolved.chatId, chatType: resolved.chatType, policy: effectivePolicy, manual: manual)
                             }
-                            if self.dualTrackState.text == .failed {
-                                // Track A already failed while Track B succeeded -> materialize reaction-only telemetry immediately.
+                            if self.dualTrackState.text == .failed || self.dualTrackState.text == .idle {
+                                // Track A failed or was skipped while Track B succeeded -> materialize reaction-only telemetry immediately.
                                 let rxTimings = PredictionStageTimings(
                                     contextMs: contextMs,
                                     visualMs: visualMs,
@@ -1648,6 +1660,11 @@ final class PredictionCoordinator {
                         self.renderDualTrackOverlay(fallbackSnapshot: snapshot)
                     }
                 }
+            }
+
+            if skipsText {
+                self.predictionTask = nil
+                return
             }
 
             do {
