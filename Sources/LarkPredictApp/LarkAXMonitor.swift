@@ -99,10 +99,12 @@ final class LarkAXMonitor {
         return trusted
     }
 
-    func pollNow() {
-        guard isLarkFrontmost, let pid = currentLarkPid, AXIsProcessTrusted() else { return }
+    /// Returns `false` when Lark could not be read, so the latest state may be outdated.
+    @discardableResult
+    func pollNow() -> Bool {
+        guard isLarkFrontmost, let pid = currentLarkPid, AXIsProcessTrusted() else { return false }
         let axStart = Date()
-        guard let result = readLarkChatAX(pid: pid) else { return }
+        guard let result = readLarkChatAX(pid: pid) else { return false }
 
         latestInputElement = result.inputElement
         latestWindowFrameCG = result.snapshot.windowFrameCG
@@ -124,6 +126,7 @@ final class LarkAXMonitor {
             }
             onChatSnapshotChanged?(result.snapshot)
         }
+        return true
     }
 
     private func startTrustPollIfNeeded() {

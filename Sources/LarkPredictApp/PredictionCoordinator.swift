@@ -85,8 +85,12 @@ final class PredictionCoordinator {
     private var currentChatAllowedState: Bool = false
 
     private var currentSnapshot: AXChatSnapshot?
+    private var conversation = ConversationTracker()
     private var currentResolvedContext: ResolvedChatContext?
-    private var currentSuggestions: [ReplySuggestion] = []
+    private var currentSuggestions: [ReplySuggestion] = [] {
+        didSet { suggestionsEpoch = conversation.epoch }
+    }
+    private var suggestionsEpoch: UInt64 = 0
     private var currentReactions: [ReactionSuggestion] = []
     private var currentReactionTargetMessageId: String = ""
     private var currentContinuation: String?
@@ -584,6 +588,7 @@ final class PredictionCoordinator {
             }
             return
         }
+        let epoch = conversation.epoch
         Task { [weak self] in
             guard let self else { return }
             let pre = self.isSnapshotPreAllowed(snap)
@@ -593,6 +598,7 @@ final class PredictionCoordinator {
             } else {
                 allowed = await self.isAllowed(chatName: snap.parentChatName.isEmpty ? snap.chatName : snap.parentChatName)
             }
+            guard self.conversation.epoch == epoch else { return }
             self.currentChatAllowedState = pre.allowed
             guard allowed else {
                 AppLog.info("Skipped manual trigger: chat not allowed by whitelist/mute policy")
@@ -749,6 +755,7 @@ final class PredictionCoordinator {
 
     private func handleChatSnapshot(_ snapshot: AXChatSnapshot) {
         currentSnapshot = snapshot
+        conversation.observe(snapshot)
         let trimmedChat = snapshot.chatName.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayObservedName: String = {
             if snapshot.isThread && !snapshot.parentChatName.isEmpty {
@@ -875,17 +882,9 @@ final class PredictionCoordinator {
 
         guard !snapshot.chatName.isEmpty else { return }
 
-        let activeTriggerKey = snapshot.isThread
-            ? "thread:\(snapshot.parentChatName.isEmpty ? trimmedChat : snapshot.parentChatName)"
-            : trimmedChat
-        let switchedBetweenThreads: Bool = {
-            guard snapshot.isThread && activeTriggerWasThread else { return false }
-            guard !snapshot.visibleMessages.isEmpty && !lastThreadVisibleMessages.isEmpty else { return false }
-            let prevSet = Set(lastThreadVisibleMessages.filter { $0.count >= 4 })
-            let curSet = Set(snapshot.visibleMessages.filter { $0.count >= 4 })
-            guard !prevSet.isEmpty && !curSet.isEmpty else { return false }
-            return prevSet.isDisjoint(with: curSet)
-        }()
+        let activeTriggerKey = snapshot.conversationKey
+        let switchedBetweenThreads = snapshot.isThread && activeTriggerWasThread
+            && AXChatSnapshot.threadLinesDiffer(lastThreadVisibleMessages, snapshot.visibleMessages)
         let isChatSwitch = (activeTriggerKey != activeChatNameForTrigger)
             || (snapshot.isThread != activeTriggerWasThread)
             || switchedBetweenThreads
@@ -2050,6 +2049,14 @@ final class PredictionCoordinator {
     }
 
     private func adoptSuggestion(_ suggestion: ReplySuggestion, shiftHeld: Bool) {
+        // Read these before polling: the poll may already load the pills of the chat the user switched to.
+        let epoch = suggestionsEpoch
+        let shownEventId = activeShownEventId
+        let idx = currentSuggestions.firstIndex(where: { $0.id == suggestion.id }) ?? 0
+        guard isStillShowing(epoch: epoch) else {
+            AppLog.info("Adopt skipped: conversation changed since the pills were shown")
+            return
+        }
         predictionGeneration &+= 1
         predictionTask?.cancel()
         predictionTask = nil
@@ -2062,25 +2069,27 @@ final class PredictionCoordinator {
             shiftHeld: shiftHeld,
             shiftClickSendEnabled: config.shiftClickSendEnabled
         )
+        var pastedHandler: (() -> Void)?
         var sendResultHandler: ((Bool) -> Void)?
         let draftChatKey = currentDraftChatKey(for: currentSnapshot)
-        if let eventId = activeShownEventId {
-            let idx = currentSuggestions.firstIndex(where: { $0.id == suggestion.id }) ?? 0
+        if let eventId = shownEventId {
             let chosenText = suggestion.text
-            telemetryStore.recordPillClicked(
-                eventId: eventId,
-                chosenIndex: idx,
-                chosenText: chosenText,
-                shiftUsed: false
-            )
-            if !shouldSend {
-                draftAdoptionTracker.beginTracking(
+            pastedHandler = { [weak self, telemetryStore] in
+                telemetryStore.recordPillClicked(
                     eventId: eventId,
-                    chatKey: draftChatKey,
-                    pastedText: chosenText
+                    chosenIndex: idx,
+                    chosenText: chosenText,
+                    shiftUsed: false
                 )
-            } else {
-                draftAdoptionTracker.reset()
+                if !shouldSend {
+                    self?.draftAdoptionTracker.beginTracking(
+                        eventId: eventId,
+                        chatKey: draftChatKey,
+                        pastedText: chosenText
+                    )
+                } else {
+                    self?.draftAdoptionTracker.reset()
+                }
             }
             sendResultHandler = { [weak self, telemetryStore] sent in
                 if sent {
@@ -2113,6 +2122,8 @@ final class PredictionCoordinator {
             inputBoxFrameCG: axMonitor.latestInputFrameCG,
             sendEnterAfterPaste: shouldSend,
             chatName: currentSnapshot?.chatName ?? "",
+            isTargetCurrent: { [weak self] in self?.isStillShowing(epoch: epoch) ?? false },
+            onPasted: pastedHandler,
             onSendResult: sendResultHandler
         )
         finishImpression(.adopted)
@@ -2130,7 +2141,8 @@ final class PredictionCoordinator {
             inputElement: axMonitor.latestInputElement,
             inputBoxFrameCG: axMonitor.latestInputFrameCG,
             sendEnterAfterPaste: false,
-            preserveCaret: true
+            preserveCaret: true,
+            isTargetCurrent: { true }
         )
         currentContinuation = nil
         overlay.hide()
@@ -2176,12 +2188,13 @@ final class PredictionCoordinator {
     }
 
     private func currentDraftChatKey(for snapshot: AXChatSnapshot?) -> String {
-        guard let snapshot else { return activeChatNameForTrigger }
-        let trimmed = snapshot.chatName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if snapshot.isThread {
-            return "thread:\(snapshot.parentChatName.isEmpty ? trimmed : snapshot.parentChatName)"
-        }
-        return trimmed
+        snapshot?.conversationKey ?? activeChatNameForTrigger
+    }
+
+    /// Re-reads Lark and checks that it still shows the conversation numbered `epoch`.
+    private func isStillShowing(epoch: UInt64) -> Bool {
+        guard axMonitor.pollNow() else { return false }
+        return currentSnapshot.map { conversation.confirms(epoch, snapshot: $0) } ?? false
     }
 
     private static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
