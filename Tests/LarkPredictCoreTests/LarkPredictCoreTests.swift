@@ -64,6 +64,15 @@ final class LarkPredictCoreTests: XCTestCase {
         XCTAssertFalse(ThemeClassifier.majorityIsDark([]))
     }
 
+    func testEmptyCaptureIsNotADarkTheme() {
+        let empty = ThemeClassifier.Pixel(r: 0, g: 0, b: 0, a: 0)
+        let white = ThemeClassifier.Pixel(r: 216, g: 216, b: 216, a: 216)
+        let dark = ThemeClassifier.Pixel(r: 30, g: 30, b: 32, a: 255)
+        XCTAssertNil(ThemeClassifier.isDark(premultiplied: Array(repeating: empty, count: 5)))
+        XCTAssertEqual(ThemeClassifier.isDark(premultiplied: [empty, empty, empty, white, white]), false)
+        XCTAssertEqual(ThemeClassifier.isDark(premultiplied: [dark, dark, dark, white, empty]), true)
+    }
+
     func testOverlayPanelBottomNeverDipsIntoInputTextLine() {
         // Plan A (slim gutter fit): production passes verticalOffset - breathingMargin = 0 net,
         // so the panel bottom edge must land exactly on the input anchor's top edge — never below it,

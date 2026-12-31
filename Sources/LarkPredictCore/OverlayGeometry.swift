@@ -87,6 +87,26 @@ public enum ThemeClassifier {
         (r + g + b) < 380
     }
 
+    public struct Pixel: Sendable {
+        public let r, g, b, a: Int
+
+        public init(r: Int, g: Int, b: Int, a: Int) {
+            self.r = r
+            self.g = g
+            self.b = b
+            self.a = a
+        }
+    }
+
+    /// Votes with the opaque-enough pixels only. An empty capture is black with zero alpha, which
+    /// would otherwise read as a dark theme; nil means "nothing was captured, keep the last answer".
+    public static func isDark(premultiplied pixels: [Pixel]) -> Bool? {
+        let votes = pixels.filter { $0.a >= 128 }.map {
+            isDarkSurface(r: $0.r * 255 / $0.a, g: $0.g * 255 / $0.a, b: $0.b * 255 / $0.a)
+        }
+        return votes.isEmpty ? nil : majorityIsDark(votes)
+    }
+
     /// Majority vote over sparsely sampled points; ties (or empty input) favor light,
     /// matching the most common Lark chat appearance.
     public static func majorityIsDark(_ votes: [Bool]) -> Bool {

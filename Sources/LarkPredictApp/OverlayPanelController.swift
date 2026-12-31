@@ -237,6 +237,15 @@ final class OverlayPanelController {
     }
 }
 
+/// Glass picks its own light or dark look from what is behind it, and hands that look to the views
+/// inside it. Text placed on glass has to read it there; the bar's own scheme can be the opposite.
+private struct OnGlass<Content: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    @ViewBuilder let content: (ColorScheme) -> Content
+
+    var body: some View { content(scheme) }
+}
+
 private struct OverlayBarView: View {
     @ObservedObject var viewModel: OverlayViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -258,14 +267,16 @@ private struct OverlayBarView: View {
     }
 
     private func askLine(_ ask: String) -> some View {
-        HStack(spacing: 5) {
-            Text("要你")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(LiquidGlassTokens.terracotta(for: colorScheme))
-            Text(ask)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(LiquidGlassTokens.ink(for: colorScheme))
-                .lineLimit(1)
+        OnGlass { scheme in
+            HStack(spacing: 5) {
+                Text("要你")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(LiquidGlassTokens.terracotta(for: scheme))
+                Text(ask)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(LiquidGlassTokens.ink(for: scheme))
+                    .lineLimit(1)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 3)
@@ -497,11 +508,13 @@ private struct OverlayBarView: View {
     private func draftRewriteBody(_ rewrite: DraftRewriteState) -> some View {
         switch rewrite {
         case .working:
-            HStack(spacing: 9) {
-                WashiThinkingDots()
-                Text("正在连成一句")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(LiquidGlassTokens.inkSecondary(for: colorScheme))
+            OnGlass { scheme in
+                HStack(spacing: 9) {
+                    WashiThinkingDots()
+                    Text("正在连成一句")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(LiquidGlassTokens.inkSecondary(for: scheme))
+                }
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 3)
@@ -509,12 +522,14 @@ private struct OverlayBarView: View {
         case .ready(let sentence):
             tabPill(label: "替换", text: sentence, maxTextWidth: 460, lineLimit: 3) { viewModel.onAcceptDraftRewrite?() }
         case .note(let note):
-            Text(note)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(LiquidGlassTokens.inkSecondary(for: colorScheme))
-                .padding(.horizontal, 13)
-                .padding(.vertical, 3)
-                .liquidGlassSurface(in: Capsule(), interactive: false)
+            OnGlass { scheme in
+                Text(note)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(LiquidGlassTokens.inkSecondary(for: scheme))
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 3)
+            .liquidGlassSurface(in: Capsule(), interactive: false)
         }
     }
 
@@ -524,29 +539,31 @@ private struct OverlayBarView: View {
 
     private func tabPill(label: String, text: String, maxTextWidth: CGFloat, lineLimit: Int, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 7) {
-                Text("Tab")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(LiquidGlassTokens.ink(for: colorScheme))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(LiquidGlassTokens.track(for: colorScheme))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(LiquidGlassTokens.rim(for: colorScheme), lineWidth: 0.6)
-                    )
-                Text(label)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(LiquidGlassTokens.inkMuted(for: colorScheme))
-                Text(text)
-                    .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(LiquidGlassTokens.ink(for: colorScheme))
-                    .lineLimit(lineLimit)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: maxTextWidth, alignment: .leading)
+            OnGlass { scheme in
+                HStack(spacing: 7) {
+                    Text("Tab")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(LiquidGlassTokens.ink(for: scheme))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(LiquidGlassTokens.track(for: scheme))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(LiquidGlassTokens.rim(for: scheme), lineWidth: 0.6)
+                        )
+                    Text(label)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(LiquidGlassTokens.inkMuted(for: scheme))
+                    Text(text)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(LiquidGlassTokens.ink(for: scheme))
+                        .lineLimit(lineLimit)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: maxTextWidth, alignment: .leading)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 2)
