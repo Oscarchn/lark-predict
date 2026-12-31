@@ -1019,6 +1019,8 @@ final class PredictionCoordinator {
         predictionGeneration &+= 1
         let gen = predictionGeneration
         predictionTask?.cancel()
+        // A pending automatic run would cancel the prediction the user asked for.
+        if manual { debounceTask?.cancel() }
         fastReactionTask?.cancel()
         fastReactionTask = nil
         dualTrackState = DualTrackOverlayState()
