@@ -273,23 +273,40 @@ public struct OwnerProfile: Codable, Equatable, Sendable {
         !([selfId, selfName] + selfAliases).allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
+    /// Ids decide when both sides have one. Otherwise the whole name must match: a colleague's name may contain the user's.
     public func isSelf(senderId: String, senderName: String) -> Bool {
-        let trimmedId = senderId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !selfId.isEmpty && !trimmedId.isEmpty && trimmedId == selfId {
-            return true
-        }
-        let trimmedName = senderName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmedName.isEmpty else { return false }
-        if !selfName.isEmpty && trimmedName == selfName.lowercased() {
-            return true
-        }
-        for alias in selfAliases {
-            let a = alias.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !a.isEmpty && (trimmedName == a || trimmedName.contains(a)) {
-                return true
+        let ownId = selfId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let otherId = senderId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ownId.isEmpty, !otherId.isEmpty { return ownId == otherId }
+
+        let name = senderName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !name.isEmpty else { return false }
+        let ownNames = Set(([selfName] + selfAliases).flatMap { own in
+            [own.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+                + ContextProvider.singlePersonNameVariants(own.lowercased())
+        })
+        if ownNames.contains(name) { return true }
+        // "Alex Lin (林明)": every part has to be the user's, "Alex (王强)" only shares the first one.
+        let parts = ContextProvider.singlePersonNameVariants(name).dropFirst()
+        return !parts.isEmpty && ownNames.isSuperset(of: parts)
+    }
+
+    /// Whether `text` mentions the user or everyone. "@Alexandra" does not mention "Alex".
+    public func isMentioned(in text: String) -> Bool {
+        let lower = text.lowercased()
+        if lower.contains("@所有人") { return true }
+        let names = (["all", selfName] + selfAliases)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        return names.contains { name in
+            let endsInLetter = name.last?.isLetter == true || name.last?.isNumber == true
+            var rest = lower[...]
+            while let match = rest.range(of: "@" + name) {
+                rest = rest[match.upperBound...]
+                guard endsInLetter, let next = rest.first, next.isLetter || next.isNumber else { return true }
             }
+            return false
         }
-        return false
     }
 }
 

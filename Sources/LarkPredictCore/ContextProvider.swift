@@ -833,21 +833,7 @@ public actor ContextProvider {
     }
 
     private func detectOwnerMentioned(messages: [ChatMessage], axLines: [String]) -> Bool {
-        var needles = ["@所有人", "@All", "@all"]
-        if !ownerProfile.selfName.isEmpty {
-            needles.append("@\(ownerProfile.selfName)")
-        }
-        for alias in ownerProfile.selfAliases where !alias.isEmpty {
-            needles.append("@\(alias)")
-        }
-        let recentTexts = messages.suffix(3).map(\.text) + Array(axLines.suffix(4))
-        for text in recentTexts {
-            let lower = text.lowercased()
-            for needle in needles where lower.contains(needle.lowercased()) {
-                return true
-            }
-        }
-        return false
+        (messages.suffix(3).map(\.text) + axLines.suffix(4)).contains(where: ownerProfile.isMentioned)
     }
 
     func resolveChatId(chatName: String, forceRefresh: Bool = false) async -> String? {
