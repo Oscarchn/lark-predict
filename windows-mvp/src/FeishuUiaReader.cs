@@ -144,6 +144,10 @@ namespace LarkPredictWin
             @"^(\d{1,2}:\d{2}(\s*[AP]M)?|昨天\s*\d{1,2}:\d{2}|今天\s*\d{1,2}:\d{2}|\d{1,2}月\d{1,2}日.*)$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static readonly Regex ClockTimeRegex = new Regex(
+            @"^((今天|昨天)\s*|(\d{4}年)?\d{1,2}月\d{1,2}日\s*)?\d{1,2}:\d{2}(\s*[AP]M)?$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private static readonly string[] UiChromeIgnore = new[]
         {
             "消息", "云文档", "任务", "日历", "Pin", "置顶", "回复话题", "查看全文", "展开", "收起",
@@ -610,6 +614,18 @@ namespace LarkPredictWin
             double currentBlockTop = 0;
             double prevRowBottom = 0;
 
+            // Feishu shows a time on separators and sender headers only; it belongs to the next message alone.
+            string currentTime = null;
+            string pendingTime = null;
+            bool pendingTimeFromHeader = false;
+            double pendingTimeTop = 0;
+            Func<double, string> takePendingTime = rowTop =>
+            {
+                string label = pendingTime;
+                pendingTime = null;
+                return mediaImages.Any(img => img.Top > pendingTimeTop && img.Top < rowTop) ? null : label;
+            };
+
             Action flush = () =>
             {
                 if (!hasCurrentMessage && currentBody.Length == 0 && !currentHasMedia) return;
@@ -645,8 +661,10 @@ namespace LarkPredictWin
                     Sender = finalSender,
                     Text = body,
                     IsSelf = currentIsSelf,
-                    HasMedia = currentHasMedia
+                    HasMedia = currentHasMedia,
+                    TimeLabel = currentTime
                 });
+                currentTime = null;
                 currentBody.Clear();
                 currentHasMedia = false;
                 hasCurrentMessage = false;
@@ -663,15 +681,23 @@ namespace LarkPredictWin
                 double rowHeight = Math.Max(first.Height, rowBottom - rowY);
 
                 // Pure date/time separator line (e.g., "昨天 18:20" / "下午5:18")
-                if (row.Count == 1 && TimeRegex.IsMatch(first.Name))
-                {
-                    continue;
-                }
+                bool isTimeRow = row.Count == 1 && TimeRegex.IsMatch(first.Name);
 
                 // Visual classification via exact bubble color (works even when Feishu hides all sender names in P2P!)
                 var visualKind = WindowCapture.ClassifyTextRowBubble(
                     winBmp, chatBg, winRect.Left, winRect.Top,
                     rowLeft, rowY, rowRight - rowLeft, rowHeight, scale);
+
+                if (isTimeRow)
+                {
+                    if (visualKind == BubbleVisualKind.HeaderOnBg && ClockTimeRegex.IsMatch(first.Name))
+                    {
+                        pendingTime = first.Name;
+                        pendingTimeFromHeader = false;
+                        pendingTimeTop = rowY;
+                    }
+                    continue;
+                }
 
                 bool alignedWithAvatar = avatars.Any(av => Math.Abs(av.Top - rowY) <= (22 * scale));
                 double relX = rowLeft - chatLeft;
@@ -697,6 +723,14 @@ namespace LarkPredictWin
                     currentBlockTop = rowY;
                     prevRowBottom = rowBottom;
 
+                    var headerTime = row.Skip(1).FirstOrDefault(x => ClockTimeRegex.IsMatch(x.Name));
+                    if (headerTime != null || pendingTimeFromHeader)
+                    {
+                        pendingTime = headerTime != null ? headerTime.Name : null;
+                        pendingTimeFromHeader = headerTime != null;
+                        pendingTimeTop = rowY;
+                    }
+
                     // Any extra non-time tokens on the same header row (e.g., system/card action)
                     var extras = row.Skip(1)
                         .Where(x => !TimeRegex.IsMatch(x.Name) && !IsIgnoredChromeText(x.Name))
@@ -707,6 +741,7 @@ namespace LarkPredictWin
                         currentSender = activeHeaderSender;
                         currentIsSelf = activeHeaderIsSelf;
                         hasCurrentMessage = true;
+                        currentTime = takePendingTime(rowY);
                         currentBody.Append(string.Join(" ", extras));
                     }
                     continue;
@@ -752,6 +787,7 @@ namespace LarkPredictWin
                         ? "我"
                         : (sawAnyHeaderSender ? activeHeaderSender : chatName);
                     hasCurrentMessage = true;
+                    currentTime = takePendingTime(rowY);
                 }
 
                 string line = string.Join(" ", row.Where(x => !TimeRegex.IsMatch(x.Name)).Select(x => x.Name)).Trim();

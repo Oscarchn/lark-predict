@@ -1489,6 +1489,25 @@ namespace LarkPredictWin
             }
         }
 
+        /// <summary>
+        /// Reopens an impression whose pills are back on screen after an interruption. It stays one impression.
+        /// </summary>
+        public bool ResumeShown(string eventId)
+        {
+            if (string.IsNullOrEmpty(eventId)) return false;
+            lock (_lock)
+            {
+                var ev = _events.LastOrDefault(x => x.EventId == eventId);
+                if (ev == null || ev.Dismissed || ev.ChosenIndex >= 0
+                    || !string.IsNullOrEmpty(ev.ChosenReactionEmoji) || !string.IsNullOrEmpty(ev.ActualSentText)) return false;
+                ev.Outcome = "pending";
+                ev.Reconciled = false;
+                ev.LastShownUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                SaveLocked();
+                return true;
+            }
+        }
+
         public void UpdateShownReactions(string eventId, List<string> shownReactions, long reactionMs = 0)
         {
             if (string.IsNullOrEmpty(eventId) || shownReactions == null) return;

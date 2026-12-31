@@ -809,6 +809,8 @@ namespace LarkPredictWin
         public string Text { get; set; }
         public bool IsSelf { get; set; }
         public bool HasMedia { get; set; }
+        /// <summary>Send time exactly as Feishu shows it, or null when it shows none for this message.</summary>
+        public string TimeLabel { get; set; }
     }
 
     public sealed class FeishuChatSnapshot
