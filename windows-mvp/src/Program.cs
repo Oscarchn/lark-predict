@@ -1765,8 +1765,9 @@ namespace LarkPredictWin
                 case ResumeDecision.Wait:
                     return;
                 case ResumeDecision.RestoreFromCache:
-                    RestoreSuspendedPills(snap);
-                    return;
+                    if (RestoreSuspendedPills(snap)) return;
+                    _lastTriggeredFingerprint = ""; // Expired or cleared by a settings change
+                    break;
                 case ResumeDecision.PredictAgain:
                     _suspendedFingerprint = null;
                     _lastTriggeredFingerprint = "";
@@ -1842,20 +1843,21 @@ namespace LarkPredictWin
         }
 
         // Same impression as before: skips the gates, the shown counters, the cooldown and the model.
-        private void RestoreSuspendedPills(FeishuChatSnapshot snap)
+        private bool RestoreSuspendedPills(FeishuChatSnapshot snap)
         {
             string fingerprint = _suspendedFingerprint;
             _suspendedFingerprint = null;
-            _lastTriggeredFingerprint = fingerprint;
-            if (_cooldownRetryTimer != null) _cooldownRetryTimer.Stop();
 
             var effPolicy = _policy.ResolveForChat(snap.ChatName);
             bool wantReactions = WantReactions(snap, effPolicy);
-            if (!TryLoadCachedTrack(BuildCacheKey(effPolicy, wantReactions, fingerprint), wantReactions, snap.ChatName, fingerprint)) return;
+            if (!TryLoadCachedTrack(BuildCacheKey(effPolicy, wantReactions, fingerprint), wantReactions, snap.ChatName, fingerprint)) return false;
 
+            _lastTriggeredFingerprint = fingerprint;
+            if (_cooldownRetryTimer != null) _cooldownRetryTimer.Stop();
             RenderDualTrackOverlay(snap);
             if (_telemetry.ResumeShown(_shownEventId)) TrackPendingEvent(_shownEventId, snap);
             AppLog.Info("Pills restored from cache text=" + _dualTrack.Suggestions.Count + " rx=" + _dualTrack.Reactions.Count);
+            return true;
         }
 
         private bool WantReactions(FeishuChatSnapshot snap, EffectiveChatPolicy effPolicy)
