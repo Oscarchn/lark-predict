@@ -73,6 +73,80 @@ final class ThreadMatchingTests: XCTestCase {
         XCTAssertEqual(cli.calls.filter { $0.contains("messages-search") }.count, searches)
     }
 
+    // MARK: A topic that cannot be found must not become another chat's topic
+
+    private let secret = "年终奖名单请勿外传"
+
+    private func onlySecretHits(text: String, chatName: String = "HR 群") throws -> FakeLarkCLI {
+        let cli = try FakeLarkCLI(self)
+        let item = FakeLarkCLI.message("om_z", chat: "oc_secret", chatName: chatName, thread: "omt_Z", text)
+        try cli.respond("""
+        *messages-search*--chat-id*) \(FakeLarkCLI.messages([])) ;;
+        *messages-search*) \(FakeLarkCLI.messages([item])) ;;
+        *threads-messages-list*omt_Z*) \(FakeLarkCLI.messages([item])) ;;
+        """)
+        return cli
+    }
+
+    private func assertOnScreenOnly(_ context: ResolvedChatContext, _ line: String, chatId: String, file: StaticString = #filePath, at sourceLine: UInt = #line) {
+        XCTAssertNil(context.threadId, file: file, line: sourceLine)
+        XCTAssertEqual(context.messages.map(\.text), [line], file: file, line: sourceLine)
+        XCTAssertEqual(context.chatId, chatId, file: file, line: sourceLine)
+        XCTAssertEqual(context.parentChatName, "项目群", file: file, line: sourceLine)
+    }
+
+    func testUnrelatedHitFromAnotherChatIsDropped() async throws {
+        let line = "刚发的新话题还没被索引"
+        let context = await (try onlySecretHits(text: secret).provider(chatIds: ["项目群": "oc_g"]))
+            .resolveContext(axSnapshot: topic([line]))
+        assertOnScreenOnly(context, line, chatId: "oc_g")
+    }
+
+    func testMatchingHitFromAnotherChatIsDropped() async throws {
+        let context = await (try onlySecretHits(text: payment).provider(chatIds: ["项目群": "oc_g"]))
+            .resolveContext(axSnapshot: topic([payment]))
+        assertOnScreenOnly(context, payment, chatId: "oc_g")
+    }
+
+    /// The parent name was read but its id was not found: another chat's id must not be filed under that name.
+    func testHitFromAnotherChatIsNotFiledUnderTheVisibleParentName() async throws {
+        let cli = try onlySecretHits(text: payment)
+        let context = await (try cli.provider()).resolveContext(axSnapshot: topic([payment]))
+        assertOnScreenOnly(context, payment, chatId: "thread:项目群 · 话题")
+        let saved = try String(contentsOf: cli.dir.appendingPathComponent("chat-id-cache.json"), encoding: .utf8)
+        XCTAssertFalse(saved.contains("oc_secret"))
+    }
+
+    func testHitInTheNamedParentChatIsAcceptedWithoutAKnownId() async throws {
+        let context = await (try onlySecretHits(text: payment, chatName: "项目群").provider())
+            .resolveContext(axSnapshot: topic([payment]))
+        XCTAssertEqual(context.threadId, "omt_Z")
+        XCTAssertEqual(context.chatId, "oc_secret")
+    }
+
+    /// The parent chat's recent messages contain other topics; none of them is the one on screen.
+    func testParentChatScanDoesNotPickAnUnrelatedTopic() async throws {
+        let cli = try FakeLarkCLI(self)
+        let other = FakeLarkCLI.message("om_A", chat: "oc_g", thread: "omt_A", login)
+        try cli.respond("""
+        *chat-messages-list*) \(FakeLarkCLI.messages([other])) ;;
+        *threads-messages-list*) \(FakeLarkCLI.messages([other])) ;;
+        """)
+        let context = await (try cli.provider(chatIds: ["项目群": "oc_g"])).resolveContext(axSnapshot: topic([payment]))
+        assertOnScreenOnly(context, payment, chatId: "oc_g")
+    }
+
+    func testParentChatScanFindsABrandNewTopic() async throws {
+        let cli = try FakeLarkCLI(self)
+        let root = FakeLarkCLI.message("om_B", chat: "oc_g", thread: "omt_B", payment)
+        try cli.respond("""
+        *chat-messages-list*) \(FakeLarkCLI.messages([root])) ;;
+        *threads-messages-list*omt_B*) \(FakeLarkCLI.messages([root])) ;;
+        """)
+        let context = await (try cli.provider(chatIds: ["项目群": "oc_g"])).resolveContext(axSnapshot: topic([payment]))
+        XCTAssertEqual(context.threadId, "omt_B")
+    }
+
     // MARK: Evidence rule
 
     func testEvidenceRule() {
