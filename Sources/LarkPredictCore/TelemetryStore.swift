@@ -1380,7 +1380,7 @@ public final class TelemetryStore: @unchecked Sendable {
             let shownReactions = (try? decoder.decode([String].self, from: Data(shownReactionsJSON.utf8))) ?? []
             let actualUserReactions = (try? decoder.decode([String].self, from: Data(actualUserReactionsJSON.utf8))) ?? []
 
-            if !shownReactions.isEmpty {
+            if !shownReactions.isEmpty, outcome != .unverifiable {
                 reactionShownCount += 1
             }
             for emoji in actualUserReactions {

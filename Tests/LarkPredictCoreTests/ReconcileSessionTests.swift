@@ -222,4 +222,40 @@ final class ReconcileSessionTests: XCTestCase {
         XCTAssertEqual(summary.reconciledTotal, 2)
         XCTAssertEqual(summary.pendingCount, 0)
     }
+
+    func testUnverifiableEventsChangeNoRate() throws {
+        let store = cli.store()
+        func show(_ index: Int) -> String {
+            store.recordShown(eventId: "e\(index)", policyVersion: 1, chatId: "oc_g", chatName: "项目群", chatType: "group",
+                              triggerSource: "test", lastIncomingMsgId: "om_\(index)", incomingText: "收到了吗",
+                              pills: ["收到"], shownReactions: ["OK"], latencyMs: 1, modelName: "m")
+            return "e\(index)"
+        }
+        XCTAssertEqual(store.markReconciled(eventId: show(0), actualSentText: nil, actualUserReactions: ["OK"]), .reactionHit)
+        XCTAssertEqual(store.markReconciled(eventId: show(1), actualSentText: "收到"), .editedHit)
+        XCTAssertEqual(store.markReconciled(eventId: show(2), actualSentText: nil), .silentIgnore)
+        let dismissed = show(3)
+        store.recordExplicitDismiss(eventId: dismissed)
+        XCTAssertEqual(store.markReconciled(eventId: dismissed, actualSentText: nil), .explicitDismiss)
+        let before = store.buildSummary(activePolicyVersion: 1)
+
+        for index in 4..<13 {
+            let id = show(index)
+            if index % 3 == 1 { store.recordExplicitDismiss(eventId: id) }
+            if index % 3 == 2 { store.recordPillClicked(eventId: id, chosenIndex: 0, chosenText: "收到", shiftUsed: false) }
+            XCTAssertEqual(store.markReconciled(eventId: id, actualSentText: nil, unverifiable: true), .unverifiable)
+        }
+        let after = store.buildSummary(activePolicyVersion: 1)
+
+        XCTAssertEqual(before.reactionAdoptionRate, 0.25)
+        XCTAssertEqual(after.reactionAdoptionRate, before.reactionAdoptionRate)
+        XCTAssertEqual(after.reactionShownCount, before.reactionShownCount)
+        XCTAssertEqual(after.pillAdoptionRate, before.pillAdoptionRate)
+        XCTAssertEqual(after.explicitDismissRate, before.explicitDismissRate)
+        XCTAssertEqual(after.shortReplyHitRate, before.shortReplyHitRate)
+        XCTAssertEqual(after.longFormRatio, before.longFormRatio)
+        XCTAssertEqual(after.versionScoreboard, before.versionScoreboard)
+        XCTAssertEqual(after.newReconciledSinceLastEvolution, before.newReconciledSinceLastEvolution)
+        XCTAssertEqual(after.totalShown, 13)
+    }
 }
