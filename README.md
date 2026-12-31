@@ -8,7 +8,7 @@ macOS 飞书（Lark）桌面端的**类 ChatGPT 预测回复助手**：根据当
 
 - **目标客户端**：macOS 企业版 Lark 桌面端（Electron 架构）。
 - **Swift 原生桌面端范式**：采用 Swift Package + 菜单栏 App + LaunchAgent 打包部署方式。
-- **飞书个人态上下文**：通过 `lark-cli --as user`（环境变量 `LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1`）实时拉取近期单聊/群聊消息，也可在配置中可选接入本地缓存库与 `owner_context`。
+- **飞书个人态上下文**：通过 `lark-cli --as user`（环境变量 `LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1`）实时拉取近期单聊/群聊消息，也可在配置中可选接入本地缓存库与 `owner_context`。没有配置 `feishuConfigPath` 时，会从 `lark-cli auth status` 识别本人（只读本地登录状态，失败会重试，日志不记录身份）；配置文件里写了本人信息则以配置为准。
 - **模型推理**：使用本机 macOS Keychain 中已存储的 Gemini API Key，默认调用 **`gemini-4-hydrogen`**（显式设置 `thinking_level = "LOW"` 以兼顾速度与多模态理解力），并保留模型配置项以便随时切换至 `gemini-3.5-flash-lite`。
 
 ## 核心交互设计
@@ -68,7 +68,7 @@ lark-predict rollback            # 一键回滚到上一版策略参数
 lark-predict logs                # 查看运行日志（不含密钥与消息原文）
 ```
 
-> **默认开启白名单防浪费（`whitelistOnly: true`）**：初始白名单为空时不会调用 Gemini API 或 `lark-cli`，0 Token 消耗。在飞书切到目标群后，可直接在菜单栏点「允许『群名』使用预测」，或在设置页 / CLI 加入白名单。
+> **默认开启白名单防浪费（`whitelistOnly: true`）**：初始白名单为空时不会调用 Gemini API，也不会读取飞书消息，0 Token 消耗。在飞书切到目标群后，可直接在菜单栏点「允许『群名』使用预测」，或在设置页 / CLI 加入白名单。
 >
 ### 策略自进化闭环（Mac & Windows 对齐）
 

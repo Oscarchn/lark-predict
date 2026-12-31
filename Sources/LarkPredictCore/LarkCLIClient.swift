@@ -60,7 +60,7 @@ public struct ChatMessagePage: Equatable, Sendable {
 
 /// Async wrapper around `/opt/homebrew/bin/lark-cli --as user --format json` with proxy stripping and Task cancellation.
 public final class LarkCLIClient: @unchecked Sendable {
-    private let binaryPath: String
+    let binaryPath: String
 
     public init(binaryPath: String = "/opt/homebrew/bin/lark-cli") {
         self.binaryPath = binaryPath
@@ -508,7 +508,37 @@ public final class LarkCLIClient: @unchecked Sendable {
         return env
     }
 
+    /// The account `lark-cli` is logged in with, or `nil` when there is none. Reads local state only, so it works offline.
+    func loggedInUser() async throws -> OwnerProfile? {
+        let output = try await runRaw(args: ["auth", "status", "--json"], timeoutSeconds: 8)
+        return Self.parseLoggedInUser(from: output)
+    }
+
+    static func parseLoggedInUser(from output: Data) -> OwnerProfile? {
+        guard let root = try? JSONSerialization.jsonObject(with: output) as? [String: Any] else { return nil }
+        let data = root["data"] as? [String: Any] ?? root
+        guard let user = (data["identities"] as? [String: Any])?["user"] as? [String: Any] else { return nil }
+        func field(_ keys: String...) -> String {
+            keys.lazy.compactMap { user[$0] as? String }.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        let profile = OwnerProfile(selfId: field("openId", "open_id"), selfName: field("userName", "name"))
+        return profile.selfId.isEmpty ? nil : profile
+    }
+
     private func run(args: [String], timeoutSeconds: TimeInterval) async throws -> [String: Any] {
+        let output = try await runRaw(args: args, timeoutSeconds: timeoutSeconds)
+        guard let obj = try? JSONSerialization.jsonObject(with: output) as? [String: Any] else {
+            throw LarkCLIError.invalidJSON
+        }
+        let ok = (obj["ok"] as? Bool) ?? false
+        let identity = (obj["identity"] as? String) ?? ""
+        guard ok && identity == "user" else {
+            throw LarkCLIError.apiError("ok=\(ok) identity=\(identity)")
+        }
+        return obj
+    }
+
+    private func runRaw(args: [String], timeoutSeconds: TimeInterval) async throws -> Data {
         guard FileManager.default.isExecutableFile(atPath: binaryPath) else {
             throw LarkCLIError.binaryNotFound(binaryPath)
         }
@@ -546,7 +576,7 @@ public final class LarkCLIClient: @unchecked Sendable {
                 let errBox = DataBox()
                 let ioGroup = DispatchGroup()
 
-                let complete: (Result<[String: Any], Error>) -> Void = { result in
+                let complete: (Result<Data, Error>) -> Void = { result in
                     finishLock.lock()
                     defer { finishLock.unlock() }
                     guard !finished else { return }
@@ -589,17 +619,7 @@ public final class LarkCLIClient: @unchecked Sendable {
                             complete(.failure(LarkCLIError.executionFailed(proc.terminationStatus, String(errStr.prefix(160)))))
                             return
                         }
-                        guard let obj = try? JSONSerialization.jsonObject(with: outData) as? [String: Any] else {
-                            complete(.failure(LarkCLIError.invalidJSON))
-                            return
-                        }
-                        let ok = (obj["ok"] as? Bool) ?? false
-                        let identity = (obj["identity"] as? String) ?? ""
-                        guard ok && identity == "user" else {
-                            complete(.failure(LarkCLIError.apiError("ok=\(ok) identity=\(identity)")))
-                            return
-                        }
-                        complete(.success(obj))
+                        complete(.success(outData))
                     }
                 }
 

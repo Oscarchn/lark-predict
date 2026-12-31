@@ -2387,7 +2387,7 @@ final class PredictionCoordinator {
         let pending = reconcileRetry.due(allPending, now: now)
         guard !pending.isEmpty else { return }
 
-        let owner = await contextProvider.currentOwnerProfile()
+        let owner = await contextProvider.identifiedOwnerProfile()
         let apiKey: String? = (config.decisionSemanticGradingEnabled && !config.mockMode)
             ? (try? keychain.loadSecret(service: config.keychainService, account: config.keychainAccount))
             : nil

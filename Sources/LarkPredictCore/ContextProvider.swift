@@ -64,7 +64,10 @@ public actor ContextProvider {
 
     private var sqliteReader: SQLiteInboxReader
     private var larkCLI: LarkCLIClient
-    private var ownerProfile: OwnerProfile
+    private var configuredOwner: OwnerProfile
+    private var detectedOwner: OwnerProfile?
+    private var ownerDetection: Task<Void, Never>?
+    private var nextOwnerDetectionAt = Date.distantPast
     private let chatIdCacheURL: URL
 
     private var chatIdCache: [String: (chatId: String, chatType: String)] = [:]
@@ -82,7 +85,7 @@ public actor ContextProvider {
     ) {
         self.sqliteReader = SQLiteInboxReader(dbPath: config.inboxSqlitePath)
         self.larkCLI = LarkCLIClient(binaryPath: config.larkCliPath)
-        self.ownerProfile = OwnerProfileLoader.load(
+        self.configuredOwner = OwnerProfileLoader.load(
             from: config.feishuConfigPath,
             contextOverride: config.ownerContextOverride
         )
@@ -257,15 +260,55 @@ public actor ContextProvider {
 
     public func updateConfig(_ config: LarkPredictConfig) {
         sqliteReader = SQLiteInboxReader(dbPath: config.inboxSqlitePath)
-        larkCLI = LarkCLIClient(binaryPath: config.larkCliPath)
-        ownerProfile = OwnerProfileLoader.load(
+        if larkCLI.binaryPath != config.larkCliPath {
+            larkCLI = LarkCLIClient(binaryPath: config.larkCliPath)
+            detectedOwner = nil
+            ownerDetection = nil
+            nextOwnerDetectionAt = .distantPast
+        }
+        configuredOwner = OwnerProfileLoader.load(
             from: config.feishuConfigPath,
             contextOverride: config.ownerContextOverride
         )
     }
 
+    private var ownerProfile: OwnerProfile {
+        guard !configuredOwner.isIdentified, let detectedOwner else { return configuredOwner }
+        return OwnerProfile(
+            selfId: detectedOwner.selfId,
+            selfName: detectedOwner.selfName,
+            ownerContext: configuredOwner.ownerContext
+        )
+    }
+
+    /// Returns what is known now; a missing identity is looked up in the background so predictions never wait for it.
     public func currentOwnerProfile() -> OwnerProfile {
-        ownerProfile
+        startOwnerDetectionIfNeeded(now: Date())
+        return ownerProfile
+    }
+
+    /// Like `currentOwnerProfile`, but waits for the lookup.
+    public func identifiedOwnerProfile(now: Date = Date()) async -> OwnerProfile {
+        startOwnerDetectionIfNeeded(now: now)
+        await ownerDetection?.value
+        return ownerProfile
+    }
+
+    /// Asks `lark-cli` who is logged in, unless the configuration already says who the user is.
+    /// Neither the identity nor the error text is logged, because both can contain the user's name or id.
+    private func startOwnerDetectionIfNeeded(now: Date) {
+        guard !configuredOwner.isIdentified, ownerDetection == nil, now >= nextOwnerDetectionAt else { return }
+        let client = larkCLI
+        ownerDetection = Task {
+            let user = try? await client.loggedInUser()
+            // The configuration switched to another lark-cli while this one was running.
+            guard client === larkCLI else { return }
+            ownerDetection = nil
+            // Known: look again after an hour in case the account changed. Unknown: retry soon.
+            nextOwnerDetectionAt = now.addingTimeInterval(user == nil ? 60 : 3600)
+            if let user { detectedOwner = user }
+            AppLog.info("ContextProvider owner detection \(user == nil ? "failed" : "succeeded")")
+        }
     }
 
     public static func isMuted(chatId: String, chatName: String, mutedChats: [String]) -> Bool {
@@ -365,7 +408,8 @@ public actor ContextProvider {
 
     public func sendOwnerDigest(markdown: String, idempotencyKey: String) async throws {
         try await larkCLI.sendSelfDigest(
-            userId: ownerProfile.selfId,
+            // A detected identity is for recognising messages only; it must not start sending any.
+            userId: configuredOwner.selfId,
             markdown: markdown,
             idempotencyKey: idempotencyKey
         )
@@ -377,6 +421,7 @@ public actor ContextProvider {
         messageLimit: Int = 15,
         includeReactions: Bool = true
     ) async -> ResolvedChatContext {
+        startOwnerDetectionIfNeeded(now: Date())
         let clampedLimit = min(30, max(5, messageLimit))
         let chatName = axSnapshot.chatName.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -914,17 +959,13 @@ public actor ContextProvider {
         return nil
     }
 
+    /// Whether the last sender name on screen is the user's.
     private func detectSelfInAXTail(_ lines: [String]) -> Bool {
-        // Look at the last few lines to see if the final message header belongs to self
-        let recent = Array(lines.suffix(5))
-        for line in recent {
-            if ownerProfile.isSelf(senderId: "", senderName: line) {
-                // Only treat as self-last if it isn't an @mention line like "@Alex"
-                if !line.hasPrefix("@") {
-                    return true
-                }
-            }
+        let recent = lines.suffix(5)
+        guard let own = recent.lastIndex(where: { !$0.hasPrefix("@") && ownerProfile.isSelf(senderId: "", senderName: $0) }) else {
+            return false
         }
-        return false
+        let knownNames = cachedThreads.reduce(into: Set(p2pCache.map(\.name))) { $0.formUnion($1.senderNames) }
+        return !recent[(own + 1)...].contains { AXTextCleaner.isLikelyBilingualSenderHeader($0) || knownNames.contains($0) }
     }
 }
