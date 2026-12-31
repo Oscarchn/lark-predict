@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -27,6 +28,7 @@ namespace LarkPredictWin
         private const ushort VK_CONTROL = 0x11;
         private const ushort VK_V = 0x56;
         private const ushort VK_RETURN = 0x0D;
+        private static readonly int[] PasteBreakingModifiers = { 0x12, 0x10, 0x5B, 0x5C }; // Alt, Shift, LWin, RWin
 
         [DllImport("user32.dll", SetLastError = true)] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
         [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseClipboard();
@@ -44,6 +46,7 @@ namespace LarkPredictWin
         [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
         [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -88,9 +91,32 @@ namespace LarkPredictWin
         private static bool _hadSavedText;
         private static uint _writtenSeq;
 
-        public static void PasteIntoFeishu(string text, FeishuChatSnapshot snap, Dispatcher uiDispatcher, bool preserveCaret = false)
+        /// <summary>
+        /// True while a held modifier would turn the injected Ctrl+V into another chord (e.g. Ctrl+Alt+V, which Chromium ignores).
+        /// </summary>
+        public static bool IsPasteModifierDown()
         {
-            if (string.IsNullOrEmpty(text)) return;
+            return PasteBreakingModifiers.Any(vk => (GetAsyncKeyState(vk) & 0x8000) != 0);
+        }
+
+        /// <summary>
+        /// Once Alt+digit is swallowed, the target app sees Alt pressed and released alone, which opens its menu.
+        /// A Ctrl tap in between prevents that (unassigned keys such as 0xE8 are ignored by some UI frameworks).
+        /// </summary>
+        public static void SendMenuMaskKey()
+        {
+            SendKeys(KeyInput(VK_CONTROL, false), KeyInput(VK_CONTROL, true));
+        }
+
+        /// <param name="canPaste">Checked right before Ctrl+V; returning false cancels the paste.</param>
+        /// <param name="onFinished">Called once with whether Ctrl+V was really issued.</param>
+        public static void PasteIntoFeishu(string text, FeishuChatSnapshot snap, Dispatcher uiDispatcher, Func<bool> canPaste, Action<bool> onFinished, bool preserveCaret = false)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                onFinished(false);
+                return;
+            }
 
             if (_restoreTimer != null)
             {
@@ -105,6 +131,7 @@ namespace LarkPredictWin
             if (!TryWriteClipboardHidden(text))
             {
                 AppLog.Error("ClipboardPaster: failed to write clipboard");
+                onFinished(false);
                 return;
             }
             _writtenSeq = GetClipboardSequenceNumber();
@@ -136,7 +163,14 @@ namespace LarkPredictWin
             pasteTimer.Tick += (s, e) =>
             {
                 pasteTimer.Stop();
-                SendCtrlV();
+                bool targetReady = snap == null || snap.WindowHwnd == IntPtr.Zero || GetForegroundWindow() == snap.WindowHwnd;
+                bool issued = targetReady && !IsPasteModifierDown() && canPaste() && SendCtrlV();
+                if (!issued)
+                {
+                    RestoreClipboard();
+                    onFinished(false);
+                    return;
+                }
 
                 // 5. Restore original clipboard after 180ms and release backup reference immediately
                 _restoreTimer = new DispatcherTimer(DispatcherPriority.Normal, uiDispatcher)
@@ -147,23 +181,29 @@ namespace LarkPredictWin
                 {
                     _restoreTimer.Stop();
                     _restoreTimer = null;
-                    if (GetClipboardSequenceNumber() == _writtenSeq)
-                    {
-                        if (_hadSavedText)
-                        {
-                            TryWriteClipboardHidden(_savedUnicodeText ?? "");
-                        }
-                        else
-                        {
-                            TryClearClipboard();
-                        }
-                    }
-                    _savedUnicodeText = null;
-                    _hadSavedText = false;
+                    RestoreClipboard();
                 };
                 _restoreTimer.Start();
+                onFinished(true);
             };
             pasteTimer.Start();
+        }
+
+        private static void RestoreClipboard()
+        {
+            if (GetClipboardSequenceNumber() == _writtenSeq)
+            {
+                if (_hadSavedText)
+                {
+                    TryWriteClipboardHidden(_savedUnicodeText ?? "");
+                }
+                else
+                {
+                    TryClearClipboard();
+                }
+            }
+            _savedUnicodeText = null;
+            _hadSavedText = false;
         }
 
         private static string TryReadClipboardUnicode(out bool hasText)
@@ -270,20 +310,22 @@ namespace LarkPredictWin
             return SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT))) == 2;
         }
 
-        private static void SendCtrlV()
+        private static bool SendCtrlV()
         {
-            var inputs = new INPUT[4];
-            inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].U.ki.wVk = VK_CONTROL;
-            inputs[1].type = INPUT_KEYBOARD;
-            inputs[1].U.ki.wVk = VK_V;
-            inputs[2].type = INPUT_KEYBOARD;
-            inputs[2].U.ki.wVk = VK_V;
-            inputs[2].U.ki.dwFlags = KEYEVENTF_KEYUP;
-            inputs[3].type = INPUT_KEYBOARD;
-            inputs[3].U.ki.wVk = VK_CONTROL;
-            inputs[3].U.ki.dwFlags = KEYEVENTF_KEYUP;
-            SendInput(4, inputs, Marshal.SizeOf(typeof(INPUT)));
+            return SendKeys(KeyInput(VK_CONTROL, false), KeyInput(VK_V, false), KeyInput(VK_V, true), KeyInput(VK_CONTROL, true));
+        }
+
+        private static INPUT KeyInput(ushort vk, bool keyUp)
+        {
+            var input = new INPUT { type = INPUT_KEYBOARD };
+            input.U.ki.wVk = vk;
+            if (keyUp) input.U.ki.dwFlags = KEYEVENTF_KEYUP;
+            return input;
+        }
+
+        private static bool SendKeys(params INPUT[] inputs)
+        {
+            return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT))) == inputs.Length;
         }
     }
 
@@ -297,7 +339,9 @@ namespace LarkPredictWin
         private const int WH_KEYBOARD_LL = 13;
         private const int WH_MOUSE_LL = 14;
         private const int WM_KEYDOWN = 0x0100;
+        private const int WM_KEYUP = 0x0101;
         private const int WM_SYSKEYDOWN = 0x0104;
+        private const int WM_SYSKEYUP = 0x0105;
         private const int WM_LBUTTONUP = 0x0202;
 
         private const int VK_BACK = 0x08;
@@ -315,6 +359,7 @@ namespace LarkPredictWin
         private const int VK_P = 0x50;
         private const int VK_PROCESSKEY = 0xE5; // Chinese/CJK IME input key
         private const uint LLKHF_INJECTED = 0x10;
+        private const int MaxKeyRepeatGapMs = 1100; // Longest Windows repeat delay is 1s; a missed key-up then expires by itself
 
         private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -336,6 +381,8 @@ namespace LarkPredictWin
         private readonly HookProc _kbProc;
         private readonly HookProc _mouseProc;
         private readonly Dispatcher _dispatcher;
+        private int _heldAdoptVk;
+        private int _heldAdoptTick;
 
         public volatile bool IsFeishuFrontmost;
         public volatile bool IsOverlayVisible;
@@ -369,15 +416,32 @@ namespace LarkPredictWin
             AppLog.Info("GlobalInputHook started kb=" + (_kbHook != IntPtr.Zero) + " mouse=" + (_mouseHook != IntPtr.Zero));
         }
 
+        internal static bool IsHeldKeyRepeat(int vk, int heldVk, int nowTick, int heldTick)
+        {
+            return heldVk != 0 && vk == heldVk && unchecked(nowTick - heldTick) < MaxKeyRepeatGapMs;
+        }
+
         private IntPtr KeyboardCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0 && IsFeishuFrontmost)
             {
                 int msg = wParam.ToInt32();
+                if ((msg == WM_KEYUP || msg == WM_SYSKEYUP) && _heldAdoptVk != 0 && Marshal.ReadInt32(lParam) == _heldAdoptVk)
+                {
+                    _heldAdoptVk = 0;
+                }
                 if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
                 {
                     var info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
                     int vk = (int)info.vkCode;
+
+                    // Auto-repeat of an adopted digit: would adopt again, or type "111" if Alt is released first
+                    if (IsHeldKeyRepeat(vk, _heldAdoptVk, Environment.TickCount, _heldAdoptTick))
+                    {
+                        _heldAdoptTick = Environment.TickCount;
+                        return (IntPtr)1;
+                    }
+
                     bool isInjected = (info.flags & LLKHF_INJECTED) != 0;
                     bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                     bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
@@ -413,6 +477,9 @@ namespace LarkPredictWin
                             int idx = vk - VK_1;
                             if (idx < SuggestionCount)
                             {
+                                _heldAdoptVk = vk;
+                                _heldAdoptTick = Environment.TickCount;
+                                ClipboardPaster.SendMenuMaskKey();
                                 _dispatcher.BeginInvoke(new Action(() => { var h = OnAdoptIndex; if (h != null) h(idx, shift); }));
                                 return (IntPtr)1;
                             }

@@ -610,6 +610,11 @@ namespace LarkPredictWin
                 if (PredictionFlowGuard.IsCallerCancellation(new TaskCanceledException(), false)
                     || !PredictionFlowGuard.IsCallerCancellation(new TaskCanceledException(), true))
                     throw new Exception("IsCallerCancellation failed to distinguish HTTP timeout from caller cancel");
+                if (!GlobalInputHook.IsHeldKeyRepeat(0x31, 0x31, 500, 0)
+                    || GlobalInputHook.IsHeldKeyRepeat(0x31, 0x31, 5000, 0)
+                    || GlobalInputHook.IsHeldKeyRepeat(0x32, 0x31, 500, 0)
+                    || GlobalInputHook.IsHeldKeyRepeat(0, 0, 0, 0))
+                    throw new Exception("IsHeldKeyRepeat must only swallow auto-repeat of the adopted digit");
 
                 // 9c. Zero-PowerShell native in-place executable swap & --wait-pid parser
                 if (ParseWaitPidArg(new[] { "--wait-pid=4242" }) != 4242
@@ -796,6 +801,11 @@ namespace LarkPredictWin
         private string _lastNonEmptyDraft = "";
         private string _lastNonEmptyDraftChat = "";
         private bool _awaitingPostEnterCheck;
+
+        // A suggestion chosen by the user whose Ctrl+V has not been issued yet (at most one)
+        private const double PasteModifierTimeoutSeconds = 5.0;
+        private PasteRequest _pendingPaste;
+        private DispatcherTimer _pasteModifierTimer;
 
         // Guarded immediate-send state
         private string _autoSendText;
@@ -1116,6 +1126,7 @@ namespace LarkPredictWin
 
         private void HandleFeishuLeftForeground()
         {
+            CancelPendingPaste("left_foreground");
             ClearPendingAutoSend();
             ClearManualTriggerState();
             if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
@@ -2394,7 +2405,7 @@ namespace LarkPredictWin
             _hook.SuggestionCount = 0;
 
             // Safety redline: Tab continuation ONLY pastes suffix at current caret; NEVER clicks mid-box and NEVER auto-sends!
-            ClipboardPaster.PasteIntoFeishu(suffix, snap, _ui, true);
+            ClipboardPaster.PasteIntoFeishu(suffix, snap, _ui, () => true, issued => { }, true);
             AppLog.Info("Accepted Tab continuation len=" + suffix.Length);
         }
 
@@ -2421,20 +2432,109 @@ namespace LarkPredictWin
 
         private void AdoptSuggestion(int idx, bool shiftHeld)
         {
+            if (_pendingPaste != null || _latestSnap == null) return;
             if (idx < 0 || idx >= _currentSuggestions.Count) return;
-            string text = _currentSuggestions[idx].Text;
-            var snap = _latestSnap;
 
-            _quietTracker.Record(ChatQuietTracker.Interaction.Adopted, _activeImpressionKey, _activeConversationKey, _activeChatKey, _activeEffPolicy);
-            bool willAutoSend = AutoSendGuard.ShouldSend(_cfg.AdoptAction, shiftHeld) && snap != null;
-            if (_cfg.EvolutionEnabled && !string.IsNullOrEmpty(_pendingEventId))
+            BeginPaste(new PasteRequest
             {
-                _telemetry.RecordClicked(_pendingEventId, idx, text);
-                _lastNonEmptyDraft = text;
-                _lastNonEmptyDraftChat = snap != null ? snap.ChatName : _pendingEventChat;
-                if (!willAutoSend)
+                Text = _currentSuggestions[idx].Text,
+                SuggestionIndex = idx,
+                WillAutoSend = AutoSendGuard.ShouldSend(_cfg.AdoptAction, shiftHeld),
+                EventId = _pendingEventId,
+                Fingerprint = _latestSnap.ContentFingerprint,
+                ImpressionKey = _activeImpressionKey,
+                ConversationKey = _activeConversationKey,
+                ChatKey = _activeChatKey,
+                Policy = _activeEffPolicy
+            });
+        }
+
+        private sealed class PasteRequest
+        {
+            public string Text;
+            public int SuggestionIndex;
+            public bool WillAutoSend;
+            public string EventId;
+            public string Fingerprint;
+            public string ImpressionKey;
+            public string ConversationKey;
+            public string ChatKey;
+            public EffectiveChatPolicy Policy;
+            public DateTime ModifierDeadlineUtc;
+        }
+
+        private void BeginPaste(PasteRequest req)
+        {
+            _pendingPaste = req;
+            if (!ClipboardPaster.IsPasteModifierDown())
+            {
+                IssuePaste(req, _latestSnap);
+                return;
+            }
+
+            // Alt from Alt+1/2/3 is usually still held; Ctrl+V only works once it is released.
+            req.ModifierDeadlineUtc = DateTime.UtcNow.AddSeconds(PasteModifierTimeoutSeconds);
+            if (_pasteModifierTimer == null)
+            {
+                _pasteModifierTimer = new DispatcherTimer(DispatcherPriority.Send, _ui) { Interval = TimeSpan.FromMilliseconds(10) };
+                _pasteModifierTimer.Tick += (s, e) => PollPasteModifiers();
+            }
+            _pasteModifierTimer.Start();
+        }
+
+        private void PollPasteModifiers()
+        {
+            var req = _pendingPaste;
+            if (req == null)
+            {
+                _pasteModifierTimer.Stop();
+                return;
+            }
+            if (ClipboardPaster.IsPasteModifierDown())
+            {
+                if (DateTime.UtcNow > req.ModifierDeadlineUtc) CancelPendingPaste("modifier_held");
+                return;
+            }
+            _pasteModifierTimer.Stop();
+            IssuePaste(req, _latestSnap);
+        }
+
+        private void CancelPendingPaste(string reason)
+        {
+            if (_pasteModifierTimer != null) _pasteModifierTimer.Stop();
+            if (_pendingPaste == null) return;
+            _pendingPaste = null;
+            AppLog.Info("Paste cancelled: " + reason);
+        }
+
+        private void IssuePaste(PasteRequest req, FeishuChatSnapshot snap)
+        {
+            ClipboardPaster.PasteIntoFeishu(req.Text, snap, _ui,
+                () => ReferenceEquals(_pendingPaste, req),
+                issued =>
                 {
-                    _draftTracker.BeginTracking(_pendingEventId, _lastNonEmptyDraftChat, text);
+                    if (!issued)
+                    {
+                        if (ReferenceEquals(_pendingPaste, req)) CancelPendingPaste("not_issued");
+                        return;
+                    }
+                    _pendingPaste = null;
+                    CompleteAdoption(req, snap);
+                });
+        }
+
+        // Runs only after Ctrl+V was really issued, so a failed paste keeps the pills and is never counted as adopted.
+        private void CompleteAdoption(PasteRequest req, FeishuChatSnapshot snap)
+        {
+            _quietTracker.Record(ChatQuietTracker.Interaction.Adopted, req.ImpressionKey, req.ConversationKey, req.ChatKey, req.Policy);
+            if (_cfg.EvolutionEnabled && !string.IsNullOrEmpty(req.EventId))
+            {
+                _telemetry.RecordClicked(req.EventId, req.SuggestionIndex, req.Text);
+                _lastNonEmptyDraft = req.Text;
+                _lastNonEmptyDraftChat = snap.ChatName;
+                if (!req.WillAutoSend)
+                {
+                    _draftTracker.BeginTracking(req.EventId, _lastNonEmptyDraftChat, req.Text);
                 }
                 else
                 {
@@ -2446,18 +2546,17 @@ namespace LarkPredictWin
             ClearManualTriggerState();
             CancelPendingPrediction();
             CancelTypingContinuation();
-            if (snap != null) _dismissedFingerprints.Add(snap.ContentFingerprint);
+            _dismissedFingerprints.Add(req.Fingerprint);
             _overlay.HideBar();
             _hook.IsOverlayVisible = false;
             _hook.IsContinuationVisible = false;
             _hook.SuggestionCount = 0;
 
-            ClipboardPaster.PasteIntoFeishu(text, snap, _ui);
-            AppLog.Info("Adopted suggestion idx=" + idx + " len=" + text.Length);
+            AppLog.Info("Adopted suggestion idx=" + req.SuggestionIndex + " len=" + req.Text.Length);
 
-            if (willAutoSend)
+            if (req.WillAutoSend)
             {
-                _autoSendText = text;
+                _autoSendText = req.Text;
                 _autoSendChat = snap.ChatName ?? "";
                 _autoSendHwnd = snap.WindowHwnd;
                 _autoSendDeadlineUtc = DateTime.UtcNow.AddMilliseconds(1500);
@@ -2527,6 +2626,7 @@ namespace LarkPredictWin
 
         private void DismissCurrent()
         {
+            CancelPendingPaste("dismissed");
             ClearPendingAutoSend();
             ClearManualTriggerState();
             if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
@@ -3183,6 +3283,7 @@ namespace LarkPredictWin
             if (_typingPauseTimer != null) _typingPauseTimer.Stop();
             if (_reactionFeedbackTimer != null) _reactionFeedbackTimer.Stop();
             if (_burstDebounceTimer != null) _burstDebounceTimer.Stop();
+            CancelPendingPaste("exit");
             if (_updateInitialTimer != null) _updateInitialTimer.Stop();
             if (_updatePeriodicTimer != null) _updatePeriodicTimer.Stop();
             if (_updateDeferredTimer != null) _updateDeferredTimer.Stop();
