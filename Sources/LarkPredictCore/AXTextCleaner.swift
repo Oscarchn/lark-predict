@@ -226,16 +226,20 @@ public enum AXTextCleaner {
         return "\(chatName)#\(tailSignature)"
     }
 
+    private static let genericAcknowledgements: Set<String> = [
+        "ok", "好的", "收到", "明白", "理解", "谢谢", "嗯", "嗯嗯", "行", "好", "哈哈", "哈哈哈",
+        "加油", "ok 加油", "没问题", "可以", "收到谢谢", "感谢",
+    ]
+
+    static func isGenericAcknowledgement(_ line: String) -> Bool {
+        genericAcknowledgements.contains(line.lowercased())
+    }
+
     /// Picks up to 2 high-signal search queries from visible Thread AX lines for `lark-cli im +messages-search`
     /// (one earlier/indexed anchor line and one recent line, skipping sender-only names, ultra-short acks, and media placeholders).
     public static func selectThreadSearchQueries(from visibleLines: [String], owner: OwnerProfile = OwnerProfile()) -> [String] {
         let real = filterRealMessageLines(visibleLines)
         guard !real.isEmpty else { return [] }
-
-        let genericShort: Set<String> = [
-            "ok", "好的", "收到", "明白", "理解", "谢谢", "嗯", "嗯嗯", "行", "好", "哈哈", "哈哈哈",
-            "加油", "ok 加油", "没问题", "可以", "收到谢谢", "感谢",
-        ]
 
         let candidates: [(index: Int, query: String, score: Int)] = real.enumerated().compactMap { idx, raw in
             let line = stripInvisible(raw)
@@ -246,8 +250,7 @@ public enum AXTextCleaner {
             if ReplyScopeClassifier.isNonTextPlaceholder(line) {
                 return nil
             }
-            let lower = line.lowercased()
-            if genericShort.contains(lower) {
+            if isGenericAcknowledgement(line) {
                 return nil
             }
             // Skip bilingual sender header lines like "Alex Lin (林明)" or "Mei Chen (陈梅)"
@@ -304,7 +307,7 @@ public enum AXTextCleaner {
         return Array(picked.prefix(2))
     }
 
-    private static func isLikelyBilingualSenderHeader(_ line: String) -> Bool {
+    static func isLikelyBilingualSenderHeader(_ line: String) -> Bool {
         guard line.count <= 32,
               !line.contains("，"), !line.contains("。"), !line.contains("？"), !line.contains("?"),
               !line.contains("！"), !line.contains("!") else {

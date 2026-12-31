@@ -57,7 +57,8 @@ public actor ContextProvider {
         let parentChatId: String
         let parentChatName: String
         let parentChatType: String
-        let snippets: [String]
+        let bodies: [String]
+        let senderNames: Set<String>
         let updatedAt: TimeInterval
     }
 
@@ -585,10 +586,8 @@ public actor ContextProvider {
             : ((lastNonThreadChat != nil && now - lastNonThreadChat!.updatedAt <= 900) ? lastNonThreadChat?.chatId : nil)
 
         // 1. 0ms local anchor cache lookup across recently active threads
-        if let cachedMatch = matchCachedThread(visibleLines: cleanedAXLines, requiredParentChatId: strictParentId, now: now) {
+        if let cachedMatch = matchCachedThread(visibleLines: cleanedAXLines, parentChatId: strictParentId, now: now) {
             resolvedThreadId = cachedMatch.threadId
-            if parentChatId.isEmpty { parentChatId = cachedMatch.parentChatId }
-            if parentChatName.isEmpty { parentChatName = cachedMatch.parentChatName }
             parentChatType = cachedMatch.parentChatType
             sourceParts.append("thread-cache")
         }
@@ -685,16 +684,14 @@ public actor ContextProvider {
                         chatIdCache[parentChatName] = (parentChatId, parentChatType)
                         saveChatIdCacheToDisk()
                     }
-                    let anchorSnippets = (threadMsgs.map(\.text) + cleanedAXLines)
-                        .map { AXTextCleaner.stripInvisible($0) }
-                        .filter { $0.count >= 4 }
                     rememberCachedThread(
                         CachedThreadRef(
                             threadId: resolvedThreadId,
                             parentChatId: parentChatId,
                             parentChatName: parentChatName,
                             parentChatType: parentChatType,
-                            snippets: Array(anchorSnippets.suffix(24)),
+                            bodies: threadMsgs.map(\.text),
+                            senderNames: Set(threadMsgs.map(\.senderName)),
                             updatedAt: Date().timeIntervalSince1970
                         )
                     )
@@ -787,32 +784,29 @@ public actor ContextProvider {
         )
     }
 
+    /// Only for a known parent chat: without it, a match could come from another group.
     private func matchCachedThread(
         visibleLines: [String],
-        requiredParentChatId: String,
+        parentChatId: String,
         now: TimeInterval
     ) -> CachedThreadRef? {
-        let cleanVisible = visibleLines
-            .map { ReplyScopeClassifier.normalizeForSimilarity($0) }
-            .filter { $0.count >= 4 }
-        guard !cleanVisible.isEmpty else { return nil }
+        guard !parentChatId.isEmpty else { return nil }
+        let recent = cachedThreads.filter { now - $0.updatedAt <= 1800 && $0.parentChatId == parentChatId }
+        let evidence = ThreadEvidence(
+            visibleLines: visibleLines,
+            names: recent.reduce(into: ownerNames) { $0.formUnion($1.senderNames) }
+        )
+        let ranked = recent
+            .filter { evidence.confirms(bodies: $0.bodies) }
+            .map { (ref: $0, score: evidence.score(bodies: $0.bodies)) }
+            .sorted { $0.score > $1.score }
+        // Two topics that explain the screen equally well: let the search decide.
+        if ranked.count > 1, ranked[0].score == ranked[1].score { return nil }
+        return ranked.first?.ref
+    }
 
-        for ref in cachedThreads {
-            if now - ref.updatedAt > 1800 { continue }
-            if !requiredParentChatId.isEmpty && !ref.parentChatId.isEmpty && ref.parentChatId != requiredParentChatId {
-                continue
-            }
-            for snippet in ref.snippets {
-                let sn = ReplyScopeClassifier.normalizeForSimilarity(snippet)
-                guard sn.count >= 4 else { continue }
-                for vis in cleanVisible {
-                    if sn.contains(vis) || vis.contains(sn) || ReplyScopeClassifier.textSimilarity(sn, vis) >= 0.65 {
-                        return ref
-                    }
-                }
-            }
-        }
-        return nil
+    private var ownerNames: Set<String> {
+        Set([ownerProfile.selfName] + ownerProfile.selfAliases)
     }
 
     private func rememberCachedThread(_ ref: CachedThreadRef) {
