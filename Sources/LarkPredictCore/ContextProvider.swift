@@ -57,13 +57,17 @@ public actor ContextProvider {
         let parentChatId: String
         let parentChatName: String
         let parentChatType: String
-        let snippets: [String]
+        let bodies: [String]
+        let senderNames: Set<String>
         let updatedAt: TimeInterval
     }
 
     private var sqliteReader: SQLiteInboxReader
     private var larkCLI: LarkCLIClient
-    private var ownerProfile: OwnerProfile
+    private var configuredOwner: OwnerProfile
+    private var detectedOwner: OwnerProfile?
+    private var ownerDetection: Task<Void, Never>?
+    private var nextOwnerDetectionAt = Date.distantPast
     private let chatIdCacheURL: URL
 
     private var chatIdCache: [String: (chatId: String, chatType: String)] = [:]
@@ -81,7 +85,7 @@ public actor ContextProvider {
     ) {
         self.sqliteReader = SQLiteInboxReader(dbPath: config.inboxSqlitePath)
         self.larkCLI = LarkCLIClient(binaryPath: config.larkCliPath)
-        self.ownerProfile = OwnerProfileLoader.load(
+        self.configuredOwner = OwnerProfileLoader.load(
             from: config.feishuConfigPath,
             contextOverride: config.ownerContextOverride
         )
@@ -256,15 +260,55 @@ public actor ContextProvider {
 
     public func updateConfig(_ config: LarkPredictConfig) {
         sqliteReader = SQLiteInboxReader(dbPath: config.inboxSqlitePath)
-        larkCLI = LarkCLIClient(binaryPath: config.larkCliPath)
-        ownerProfile = OwnerProfileLoader.load(
+        if larkCLI.binaryPath != config.larkCliPath {
+            larkCLI = LarkCLIClient(binaryPath: config.larkCliPath)
+            detectedOwner = nil
+            ownerDetection = nil
+            nextOwnerDetectionAt = .distantPast
+        }
+        configuredOwner = OwnerProfileLoader.load(
             from: config.feishuConfigPath,
             contextOverride: config.ownerContextOverride
         )
     }
 
+    private var ownerProfile: OwnerProfile {
+        guard !configuredOwner.isIdentified, let detectedOwner else { return configuredOwner }
+        return OwnerProfile(
+            selfId: detectedOwner.selfId,
+            selfName: detectedOwner.selfName,
+            ownerContext: configuredOwner.ownerContext
+        )
+    }
+
+    /// Returns what is known now; a missing identity is looked up in the background so predictions never wait for it.
     public func currentOwnerProfile() -> OwnerProfile {
-        ownerProfile
+        startOwnerDetectionIfNeeded(now: Date())
+        return ownerProfile
+    }
+
+    /// Like `currentOwnerProfile`, but waits for the lookup.
+    public func identifiedOwnerProfile(now: Date = Date()) async -> OwnerProfile {
+        startOwnerDetectionIfNeeded(now: now)
+        await ownerDetection?.value
+        return ownerProfile
+    }
+
+    /// Asks `lark-cli` who is logged in, unless the configuration already says who the user is.
+    /// Neither the identity nor the error text is logged, because both can contain the user's name or id.
+    private func startOwnerDetectionIfNeeded(now: Date) {
+        guard !configuredOwner.isIdentified, ownerDetection == nil, now >= nextOwnerDetectionAt else { return }
+        let client = larkCLI
+        ownerDetection = Task {
+            let user = try? await client.loggedInUser()
+            // The configuration switched to another lark-cli while this one was running.
+            guard client === larkCLI else { return }
+            ownerDetection = nil
+            // Known: look again after an hour in case the account changed. Unknown: retry soon.
+            nextOwnerDetectionAt = now.addingTimeInterval(user == nil ? 60 : 3600)
+            if let user { detectedOwner = user }
+            AppLog.info("ContextProvider owner detection \(user == nil ? "failed" : "succeeded")")
+        }
     }
 
     public static func isMuted(chatId: String, chatName: String, mutedChats: [String]) -> Bool {
@@ -314,39 +358,39 @@ public actor ContextProvider {
     }
 
     /// Direct message fetch used for 90s ground-truth telemetry reconciliation (supports both chats and Feishu threads).
-    /// Always skips reaction hydration (`includeReactions: false`) because per-message reactions on the incoming message
-    /// are queried separately via `fetchMessageReactionsDirect`.
+    /// Throws when the messages could not be read, so callers never mistake that for a chat without a reply.
+    /// Always skips reaction hydration because per-message reactions are queried separately via `fetchMessageReactionsDirect`.
     public func fetchRecentMessagesDirect(
         chatId: String,
         threadId: String? = nil,
-        limit: Int = 12
-    ) async -> [ChatMessage] {
+        limit: Int = 12,
+        before: Date? = nil
+    ) async throws -> ChatMessagePage {
         if let cleanThread = threadId?.trimmingCharacters(in: .whitespacesAndNewlines),
            cleanThread.hasPrefix("omt_") || cleanThread.hasPrefix("om_") {
-            return (try? await larkCLI.fetchThreadMessages(
+            return try await larkCLI.fetchThreadMessagePage(
                 threadId: cleanThread,
                 limit: limit,
                 ownerSelfId: ownerProfile.selfId,
                 includeReactions: false
-            )) ?? []
+            )
         }
-        guard !chatId.isEmpty,
-              !chatId.hasPrefix("ax:"),
-              !chatId.hasPrefix("name:"),
-              !chatId.hasPrefix("thread:") else {
-            return []
+        guard ReconcileSession.isRealChatId(chatId) else {
+            throw LarkCLIError.apiError("chat id unresolved")
         }
-        let sql = sqliteReader.fetchRecentMessages(chatId: chatId, limit: limit)
-        let now = Date().timeIntervalSince1970
-        if !sql.messages.isEmpty && (now - sql.latestTimestamp <= 30.0) {
-            return sql.messages
+        if before == nil {
+            let sql = sqliteReader.fetchRecentMessages(chatId: chatId, limit: limit)
+            if !sql.messages.isEmpty && (Date().timeIntervalSince1970 - sql.latestTimestamp <= 30.0) {
+                return ChatMessagePage(messages: sql.messages, hasMore: sql.messages.count >= limit)
+            }
         }
-        return (try? await larkCLI.fetchChatMessages(
+        return try await larkCLI.fetchChatMessagePage(
             chatId: chatId,
             limit: limit,
+            before: before,
             ownerSelfId: ownerProfile.selfId,
             includeReactions: false
-        )) ?? sql.messages
+        )
     }
 
     public func addReaction(messageId: String, emojiType: String) async throws -> String {
@@ -357,14 +401,15 @@ public actor ContextProvider {
         try await larkCLI.deleteMessageReaction(messageId: messageId, reactionId: reactionId)
     }
 
-    public func fetchMessageReactionsDirect(messageId: String) async -> [MessageReactionRecord] {
+    public func fetchMessageReactionsDirect(messageId: String) async throws -> [MessageReactionRecord] {
         guard messageId.hasPrefix("om_") else { return [] }
-        return (try? await larkCLI.listMessageReactions(messageId: messageId)) ?? []
+        return try await larkCLI.listMessageReactions(messageId: messageId)
     }
 
     public func sendOwnerDigest(markdown: String, idempotencyKey: String) async throws {
         try await larkCLI.sendSelfDigest(
-            userId: ownerProfile.selfId,
+            // A detected identity is for recognising messages only; it must not start sending any.
+            userId: configuredOwner.selfId,
             markdown: markdown,
             idempotencyKey: idempotencyKey
         )
@@ -376,6 +421,7 @@ public actor ContextProvider {
         messageLimit: Int = 15,
         includeReactions: Bool = true
     ) async -> ResolvedChatContext {
+        startOwnerDetectionIfNeeded(now: Date())
         let clampedLimit = min(30, max(5, messageLimit))
         let chatName = axSnapshot.chatName.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -511,51 +557,67 @@ public actor ContextProvider {
         )
     }
 
-    /// Ranks thread search hits against visible AX thread lines and optional parent chat ID.
+    /// The thread whose hits explain the visible lines best, or `nil` when none of them shares a line with the screen.
     public static func selectBestThreadSearchHit(
         _ hits: [ThreadSearchHit],
         visibleLines: [String],
         preferredChatId: String? = nil
     ) -> ThreadSearchHit? {
-        guard !hits.isEmpty else { return nil }
-        let cleanVisible = visibleLines
-            .map { AXTextCleaner.stripInvisible($0) }
-            .filter { $0.count >= 4 }
+        rankThreadSearchHits(hits, evidence: ThreadEvidence(visibleLines: visibleLines), preferredChatId: preferredChatId).first
+    }
 
-        var scored: [(hit: ThreadSearchHit, score: Int)] = []
-        for hit in hits {
-            var score = 0
-            if let preferredChatId, !preferredChatId.isEmpty, hit.chatId == preferredChatId {
-                score += 50
+    /// One hit per thread, best match first. Threads that share nothing with the screen are left out.
+    private static func rankThreadSearchHits(
+        _ hits: [ThreadSearchHit],
+        evidence: ThreadEvidence,
+        preferredChatId: String?
+    ) -> [ThreadSearchHit] {
+        Dictionary(grouping: hits, by: \.threadId).values
+            .compactMap { group -> (hit: ThreadSearchHit, score: ThreadEvidence.Score, preferred: Int)? in
+                let score = evidence.score(bodies: group.map(\.text))
+                guard score > .none, let newest = group.max(by: { $0.createdAt < $1.createdAt }) else { return nil }
+                return (newest, score, newest.chatId == preferredChatId ? 1 : 0)
             }
-            let hitBody = AXTextCleaner.stripInvisible(hit.text)
-            if !hitBody.isEmpty {
-                let hitNorm = ReplyScopeClassifier.normalizeForSimilarity(hitBody)
-                var overlapBonus = 0
-                for line in cleanVisible {
-                    let lineNorm = ReplyScopeClassifier.normalizeForSimilarity(line)
-                    guard lineNorm.count >= 4 else { continue }
-                    if hitNorm.contains(lineNorm) || lineNorm.contains(hitNorm) {
-                        overlapBonus = max(overlapBonus, 40)
-                    } else {
-                        let sim = ReplyScopeClassifier.textSimilarity(hitBody, line)
-                        if sim >= 0.45 {
-                            overlapBonus = max(overlapBonus, Int((sim * 40.0).rounded()))
-                        }
-                    }
-                }
-                score += overlapBonus
-            }
-            scored.append((hit, score))
-        }
+            .sorted { ($0.score, $0.preferred, $0.hit.createdAt) > ($1.score, $1.preferred, $1.hit.createdAt) }
+            .map(\.hit)
+    }
 
-        scored.sort { lhs, rhs in
-            if lhs.score != rhs.score {
-                return lhs.score > rhs.score
+    private struct ConfirmedThread {
+        let hit: ThreadSearchHit
+        let messages: [ChatMessage]
+    }
+
+    /// Opens the best-ranked threads and returns the first one whose messages are the ones on screen.
+    private func openConfirmedThread(
+        among hits: [ThreadSearchHit],
+        visibleLines: [String],
+        preferredChatId: String?,
+        messageLimit: Int,
+        includeReactions: Bool,
+        opened: inout Set<String>
+    ) async throws -> ConfirmedThread? {
+        let evidence = ThreadEvidence(visibleLines: visibleLines, names: ownerNames)
+        let ranked = Self.rankThreadSearchHits(hits, evidence: evidence, preferredChatId: preferredChatId)
+        for hit in ranked.filter({ !opened.contains($0.threadId) }).prefix(2) {
+            opened.insert(hit.threadId)
+            let messages = try await larkCLI.fetchThreadMessages(
+                threadId: hit.threadId,
+                limit: messageLimit,
+                ownerSelfId: ownerProfile.selfId,
+                includeReactions: includeReactions
+            )
+            let knownBodies = hits.filter { $0.threadId == hit.threadId }.map(\.text)
+            let fullEvidence = ThreadEvidence(
+                visibleLines: visibleLines,
+                names: ownerNames.union(messages.map(\.senderName))
+            )
+            if !messages.isEmpty,
+               messages.allSatisfy({ $0.chatId.isEmpty || $0.chatId == hit.chatId }),
+               fullEvidence.confirms(bodies: knownBodies + messages.map(\.text)) {
+                return ConfirmedThread(hit: hit, messages: messages)
             }
-            return lhs.hit.createdAt > rhs.hit.createdAt
         }
-        return scored.first?.hit
+        return nil
     }
 
     private func resolveThreadContext(
@@ -571,7 +633,8 @@ public actor ContextProvider {
         var resolvedThreadId = ""
         var sourceParts: [String] = []
 
-        if !parentChatName.isEmpty && !AXTextCleaner.isThreadHeaderTitle(parentChatName) {
+        if AXTextCleaner.isThreadHeaderTitle(parentChatName) { parentChatName = "" }
+        if !parentChatName.isEmpty {
             parentChatId = await resolveChatId(chatName: parentChatName, forceRefresh: forceRefresh) ?? ""
             if let cachedRef = chatIdCache[parentChatName] {
                 parentChatType = cachedRef.chatType
@@ -579,46 +642,60 @@ public actor ContextProvider {
         }
 
         let now = Date().timeIntervalSince1970
-        let strictParentId = parentChatId
-        let softParentHintId: String? = !parentChatId.isEmpty
-            ? parentChatId
-            : ((lastNonThreadChat != nil && now - lastNonThreadChat!.updatedAt <= 900) ? lastNonThreadChat?.chatId : nil)
+        let visibleParentId = parentChatId
+        let visibleParentName = parentChatName
+        let recentChatId = lastNonThreadChat.flatMap { now - $0.updatedAt <= 900 ? $0.chatId : nil }
+        // The chat the user came from is only a guess, so it is used when the header names no chat at all.
+        let likelyParentId: String? = !visibleParentId.isEmpty ? visibleParentId : (visibleParentName.isEmpty ? recentChatId : nil)
 
-        // 1. 0ms local anchor cache lookup across recently active threads
-        if let cachedMatch = matchCachedThread(visibleLines: cleanedAXLines, requiredParentChatId: strictParentId, now: now) {
-            resolvedThreadId = cachedMatch.threadId
-            if parentChatId.isEmpty { parentChatId = cachedMatch.parentChatId }
-            if parentChatName.isEmpty { parentChatName = cachedMatch.parentChatName }
-            parentChatType = cachedMatch.parentChatType
-            sourceParts.append("thread-cache")
+        // A topic of another chat must never be used under the visible chat's name.
+        func belongsToVisibleParent(_ hit: ThreadSearchHit) -> Bool {
+            if !visibleParentId.isEmpty { return hit.chatId == visibleParentId }
+            return visibleParentName.isEmpty
+                || LarkCLIClient.matchesGroupTitle(query: visibleParentName, candidate: hit.chatName)
+        }
+
+        var confirmed: ConfirmedThread?
+        var opened = Set<String>()
+
+        // 1. Local anchor cache across recently active threads
+        if let cached = matchCachedThread(visibleLines: cleanedAXLines, parentChatId: visibleParentId, now: now) {
+            let hits = cached.bodies.map {
+                ThreadSearchHit(messageId: "", chatId: cached.parentChatId, chatName: cached.parentChatName,
+                                chatType: cached.parentChatType, threadId: cached.threadId, text: $0, createdAt: 0)
+            }
+            do {
+                confirmed = try await openConfirmedThread(
+                    among: hits, visibleLines: cleanedAXLines, preferredChatId: likelyParentId,
+                    messageLimit: messageLimit, includeReactions: includeReactions, opened: &opened
+                )
+            } catch is CancellationError {
+                return cancelledThreadContext(parentChatName: parentChatName)
+            } catch {
+                // Its cached messages already matched the screen; only the refresh failed.
+                resolvedThreadId = cached.threadId
+                AppLog.error("ContextProvider fetchThreadMessages failed threadId=\(cached.threadId): \(error.localizedDescription)")
+            }
+            if confirmed != nil || !resolvedThreadId.isEmpty { sourceParts.append("thread-cache") }
         }
 
         // 2. Discover `thread_id` (`omt_...`) via `lark-cli im +messages-search`
-        if resolvedThreadId.isEmpty {
+        if confirmed == nil, resolvedThreadId.isEmpty {
             let queries = AXTextCleaner.selectThreadSearchQueries(from: cleanedAXLines, owner: ownerProfile)
-            for q in queries {
+            for q in queries where confirmed == nil {
                 if Task.isCancelled {
                     return cancelledThreadContext(parentChatName: parentChatName)
                 }
                 do {
-                    var hits: [ThreadSearchHit] = []
-                    if !strictParentId.isEmpty {
-                        hits = try await larkCLI.searchMessagesForThread(query: q, chatId: strictParentId, limit: 8)
-                    }
-                    if hits.isEmpty {
-                        hits = try await larkCLI.searchMessagesForThread(query: q, chatId: nil, limit: 10)
-                    }
-                    if let best = Self.selectBestThreadSearchHit(
-                        hits,
-                        visibleLines: cleanedAXLines,
-                        preferredChatId: softParentHintId
-                    ) {
-                        resolvedThreadId = best.threadId
-                        if parentChatId.isEmpty { parentChatId = best.chatId }
-                        if parentChatName.isEmpty { parentChatName = best.chatName }
-                        if !best.chatType.isEmpty { parentChatType = best.chatType }
-                        break
-                    }
+                    let hits = try await larkCLI.searchMessagesForThread(
+                        query: q,
+                        chatId: visibleParentId.isEmpty ? nil : visibleParentId,
+                        limit: 10
+                    )
+                    confirmed = try await openConfirmedThread(
+                        among: hits.filter(belongsToVisibleParent), visibleLines: cleanedAXLines, preferredChatId: likelyParentId,
+                        messageLimit: messageLimit, includeReactions: includeReactions, opened: &opened
+                    )
                 } catch is CancellationError {
                     return cancelledThreadContext(parentChatName: parentChatName)
                 } catch {
@@ -628,7 +705,7 @@ public actor ContextProvider {
         }
 
         // 3. Fallback for brand-new unindexed threads when parent chat ID is known: scan recent chat messages for `thread_id`
-        if resolvedThreadId.isEmpty, let candidateChatId = softParentHintId, candidateChatId.hasPrefix("oc_") {
+        if confirmed == nil, resolvedThreadId.isEmpty, let candidateChatId = likelyParentId, candidateChatId.hasPrefix("oc_") {
             do {
                 let parentMsgs = try await larkCLI.fetchChatMessages(
                     chatId: candidateChatId,
@@ -648,15 +725,10 @@ public actor ContextProvider {
                         createdAt: m.createdAt
                     )
                 }
-                if let best = Self.selectBestThreadSearchHit(
-                    threadedHits,
-                    visibleLines: cleanedAXLines,
-                    preferredChatId: candidateChatId
-                ) {
-                    resolvedThreadId = best.threadId
-                    if parentChatId.isEmpty { parentChatId = best.chatId }
-                    if parentChatName.isEmpty { parentChatName = best.chatName }
-                }
+                confirmed = try await openConfirmedThread(
+                    among: threadedHits, visibleLines: cleanedAXLines, preferredChatId: candidateChatId,
+                    messageLimit: messageLimit, includeReactions: includeReactions, opened: &opened
+                )
             } catch is CancellationError {
                 return cancelledThreadContext(parentChatName: parentChatName)
             } catch {
@@ -664,46 +736,31 @@ public actor ContextProvider {
             }
         }
 
-        // 4. Fetch full chronological thread messages (root + replies + reactions + real `om_` IDs)
+        // 4. Without a confirmed thread, the lines on screen are the only trustworthy context.
         var messages: [ChatMessage] = []
         var usedAXFallback = false
-        if !resolvedThreadId.isEmpty {
-            do {
-                let threadMsgs = try await larkCLI.fetchThreadMessages(
-                    threadId: resolvedThreadId,
-                    limit: messageLimit,
-                    ownerSelfId: ownerProfile.selfId,
-                    includeReactions: includeReactions
-                )
-                if !threadMsgs.isEmpty {
-                    messages = threadMsgs
-                    sourceParts.append("lark-cli-thread")
-                    if parentChatId.isEmpty, let firstChatId = threadMsgs.last?.chatId, firstChatId.hasPrefix("oc_") {
-                        parentChatId = firstChatId
-                    }
-                    if !parentChatName.isEmpty && parentChatId.hasPrefix("oc_") && chatIdCache[parentChatName] == nil {
-                        chatIdCache[parentChatName] = (parentChatId, parentChatType)
-                        saveChatIdCacheToDisk()
-                    }
-                    let anchorSnippets = (threadMsgs.map(\.text) + cleanedAXLines)
-                        .map { AXTextCleaner.stripInvisible($0) }
-                        .filter { $0.count >= 4 }
-                    rememberCachedThread(
-                        CachedThreadRef(
-                            threadId: resolvedThreadId,
-                            parentChatId: parentChatId,
-                            parentChatName: parentChatName,
-                            parentChatType: parentChatType,
-                            snippets: Array(anchorSnippets.suffix(24)),
-                            updatedAt: Date().timeIntervalSince1970
-                        )
-                    )
-                }
-            } catch is CancellationError {
-                return cancelledThreadContext(parentChatName: parentChatName)
-            } catch {
-                AppLog.error("ContextProvider fetchThreadMessages failed threadId=\(resolvedThreadId): \(error.localizedDescription)")
+        if let confirmed {
+            messages = confirmed.messages
+            resolvedThreadId = confirmed.hit.threadId
+            if parentChatId.isEmpty { parentChatId = confirmed.hit.chatId }
+            if parentChatName.isEmpty { parentChatName = confirmed.hit.chatName }
+            if !confirmed.hit.chatType.isEmpty { parentChatType = confirmed.hit.chatType }
+            sourceParts.append("lark-cli-thread")
+            if !parentChatName.isEmpty && parentChatId.hasPrefix("oc_") && chatIdCache[parentChatName] == nil {
+                chatIdCache[parentChatName] = (parentChatId, parentChatType)
+                saveChatIdCacheToDisk()
             }
+            rememberCachedThread(
+                CachedThreadRef(
+                    threadId: resolvedThreadId,
+                    parentChatId: parentChatId,
+                    parentChatName: parentChatName,
+                    parentChatType: parentChatType,
+                    bodies: messages.map(\.text),
+                    senderNames: Set(messages.map(\.senderName)),
+                    updatedAt: Date().timeIntervalSince1970
+                )
+            )
         }
 
         let displayChatName = parentChatName.isEmpty ? "Thread" : "\(parentChatName) · 话题"
@@ -787,32 +844,29 @@ public actor ContextProvider {
         )
     }
 
+    /// Only for a known parent chat: without it, a match could come from another group.
     private func matchCachedThread(
         visibleLines: [String],
-        requiredParentChatId: String,
+        parentChatId: String,
         now: TimeInterval
     ) -> CachedThreadRef? {
-        let cleanVisible = visibleLines
-            .map { ReplyScopeClassifier.normalizeForSimilarity($0) }
-            .filter { $0.count >= 4 }
-        guard !cleanVisible.isEmpty else { return nil }
+        guard !parentChatId.isEmpty else { return nil }
+        let recent = cachedThreads.filter { now - $0.updatedAt <= 1800 && $0.parentChatId == parentChatId }
+        let evidence = ThreadEvidence(
+            visibleLines: visibleLines,
+            names: recent.reduce(into: ownerNames) { $0.formUnion($1.senderNames) }
+        )
+        let ranked = recent
+            .filter { evidence.confirms(bodies: $0.bodies) }
+            .map { (ref: $0, score: evidence.score(bodies: $0.bodies)) }
+            .sorted { $0.score > $1.score }
+        // Two topics that explain the screen equally well: let the search decide.
+        if ranked.count > 1, ranked[0].score == ranked[1].score { return nil }
+        return ranked.first?.ref
+    }
 
-        for ref in cachedThreads {
-            if now - ref.updatedAt > 1800 { continue }
-            if !requiredParentChatId.isEmpty && !ref.parentChatId.isEmpty && ref.parentChatId != requiredParentChatId {
-                continue
-            }
-            for snippet in ref.snippets {
-                let sn = ReplyScopeClassifier.normalizeForSimilarity(snippet)
-                guard sn.count >= 4 else { continue }
-                for vis in cleanVisible {
-                    if sn.contains(vis) || vis.contains(sn) || ReplyScopeClassifier.textSimilarity(sn, vis) >= 0.65 {
-                        return ref
-                    }
-                }
-            }
-        }
-        return nil
+    private var ownerNames: Set<String> {
+        Set([ownerProfile.selfName] + ownerProfile.selfAliases)
     }
 
     private func rememberCachedThread(_ ref: CachedThreadRef) {
@@ -824,24 +878,10 @@ public actor ContextProvider {
     }
 
     private func detectOwnerMentioned(messages: [ChatMessage], axLines: [String]) -> Bool {
-        var needles = ["@所有人", "@All", "@all"]
-        if !ownerProfile.selfName.isEmpty {
-            needles.append("@\(ownerProfile.selfName)")
-        }
-        for alias in ownerProfile.selfAliases where !alias.isEmpty {
-            needles.append("@\(alias)")
-        }
-        let recentTexts = messages.suffix(3).map(\.text) + Array(axLines.suffix(4))
-        for text in recentTexts {
-            let lower = text.lowercased()
-            for needle in needles where lower.contains(needle.lowercased()) {
-                return true
-            }
-        }
-        return false
+        (messages.suffix(3).map(\.text) + axLines.suffix(4)).contains(where: ownerProfile.isMentioned)
     }
 
-    private func resolveChatId(chatName: String, forceRefresh: Bool = false) async -> String? {
+    func resolveChatId(chatName: String, forceRefresh: Bool = false) async -> String? {
         if let cached = chatIdCache[chatName] {
             if !(cached.chatType == "p2p" && Self.looksLikeMultiPersonGroupName(chatName)) {
                 return cached.chatId
@@ -919,17 +959,13 @@ public actor ContextProvider {
         return nil
     }
 
+    /// Whether the last sender name on screen is the user's.
     private func detectSelfInAXTail(_ lines: [String]) -> Bool {
-        // Look at the last few lines to see if the final message header belongs to self
-        let recent = Array(lines.suffix(5))
-        for line in recent {
-            if ownerProfile.isSelf(senderId: "", senderName: line) {
-                // Only treat as self-last if it isn't an @mention line like "@Alex"
-                if !line.hasPrefix("@") {
-                    return true
-                }
-            }
+        let recent = lines.suffix(5)
+        guard let own = recent.lastIndex(where: { !$0.hasPrefix("@") && ownerProfile.isSelf(senderId: "", senderName: $0) }) else {
+            return false
         }
-        return false
+        let knownNames = cachedThreads.reduce(into: Set(p2pCache.map(\.name))) { $0.formUnion($1.senderNames) }
+        return !recent[(own + 1)...].contains { AXTextCleaner.isLikelyBilingualSenderHeader($0) || knownNames.contains($0) }
     }
 }

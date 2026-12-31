@@ -46,9 +46,21 @@ public struct ThreadSearchHit: Equatable, Sendable {
     }
 }
 
+/// The latest messages of a chat or thread, in chronological order.
+public struct ChatMessagePage: Equatable, Sendable {
+    public let messages: [ChatMessage]
+    /// Older messages exist that are not on this page.
+    public let hasMore: Bool
+
+    public init(messages: [ChatMessage], hasMore: Bool) {
+        self.messages = messages
+        self.hasMore = hasMore
+    }
+}
+
 /// Async wrapper around `/opt/homebrew/bin/lark-cli --as user --format json` with proxy stripping and Task cancellation.
 public final class LarkCLIClient: @unchecked Sendable {
-    private let binaryPath: String
+    let binaryPath: String
 
     public init(binaryPath: String = "/opt/homebrew/bin/lark-cli") {
         self.binaryPath = binaryPath
@@ -220,6 +232,19 @@ public final class LarkCLIClient: @unchecked Sendable {
         includeReactions: Bool = true
     ) async throws -> [ChatMessage] {
         guard !chatId.isEmpty else { return [] }
+        return try await fetchChatMessagePage(
+            chatId: chatId, limit: limit, ownerSelfId: ownerSelfId, includeReactions: includeReactions
+        ).messages
+    }
+
+    /// Like `fetchChatMessages`, optionally ending at `before` instead of now.
+    func fetchChatMessagePage(
+        chatId: String,
+        limit: Int,
+        before: Date? = nil,
+        ownerSelfId: String = "",
+        includeReactions: Bool
+    ) async throws -> ChatMessagePage {
         var args = [
             "im", "+chat-messages-list",
             "--chat-id", chatId,
@@ -231,18 +256,29 @@ public final class LarkCLIClient: @unchecked Sendable {
         if !includeReactions {
             args.insert("--no-reactions", at: 6)
         }
-        let json = try await run(args: args, timeoutSeconds: 15)
-
-        guard let data = json["data"] as? [String: Any],
-              let rawMessages = data["messages"] as? [[String: Any]] else {
-            return []
+        if let before {
+            args += ["--end", ISO8601DateFormatter().string(from: before)]
         }
-
-        var normalized = rawMessages.compactMap {
+        let json = try await run(args: args, timeoutSeconds: 15)
+        return try Self.parseMessagePage(json, limit: limit) {
             Self.normalizeMessage($0, fallbackChatId: chatId, ownerSelfId: ownerSelfId)
         }
-        normalized.reverse()
-        return normalized
+    }
+
+    private static func parseMessagePage(
+        _ json: [String: Any],
+        limit: Int,
+        normalize: ([String: Any]) -> ChatMessage?
+    ) throws -> ChatMessagePage {
+        // The list is present even when it is empty, so a missing one is a broken answer, not an empty chat.
+        guard let data = json["data"] as? [String: Any],
+              let raw = data["messages"] as? [[String: Any]] else {
+            throw LarkCLIError.invalidJSON
+        }
+        return ChatMessagePage(
+            messages: raw.compactMap(normalize).reversed(),
+            hasMore: (data["has_more"] as? Bool) ?? (raw.count >= limit)
+        )
     }
 
     /// Fetches the latest `limit` messages inside a Feishu thread (`omt_...` or `om_...`) in chronological order.
@@ -254,9 +290,20 @@ public final class LarkCLIClient: @unchecked Sendable {
     ) async throws -> [ChatMessage] {
         let cleanThreadId = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleanThreadId.hasPrefix("omt_") || cleanThreadId.hasPrefix("om_") else { return [] }
+        return try await fetchThreadMessagePage(
+            threadId: cleanThreadId, limit: limit, ownerSelfId: ownerSelfId, includeReactions: includeReactions
+        ).messages
+    }
+
+    func fetchThreadMessagePage(
+        threadId: String,
+        limit: Int,
+        ownerSelfId: String = "",
+        includeReactions: Bool
+    ) async throws -> ChatMessagePage {
         var args = [
             "im", "+threads-messages-list",
-            "--thread", cleanThreadId,
+            "--thread", threadId,
             "--order", "desc",
             "--page-size", String(min(50, max(1, limit))),
             "--as", "user",
@@ -267,16 +314,9 @@ public final class LarkCLIClient: @unchecked Sendable {
         }
         let json = try await run(args: args, timeoutSeconds: 15)
 
-        guard let data = json["data"] as? [String: Any],
-              let rawMessages = data["messages"] as? [[String: Any]] else {
-            return []
+        return try Self.parseMessagePage(json, limit: limit) {
+            Self.normalizeMessage($0, fallbackChatId: "", fallbackThreadId: threadId, ownerSelfId: ownerSelfId)
         }
-
-        var normalized = rawMessages.compactMap {
-            Self.normalizeMessage($0, fallbackChatId: "", fallbackThreadId: cleanThreadId, ownerSelfId: ownerSelfId)
-        }
-        normalized.reverse()
-        return normalized
     }
 
     /// Searches Feishu messages by keyword to discover a thread's `thread_id` (`omt_...`), parent `chat_id`, and `chat_name`.
@@ -402,10 +442,9 @@ public final class LarkCLIClient: @unchecked Sendable {
             "--format", "json",
         ], timeoutSeconds: 12)
 
-        guard let data = res["data"] as? [String: Any],
-              let items = data["items"] as? [[String: Any]] else {
-            return []
-        }
+        guard let data = res["data"] as? [String: Any] else { throw LarkCLIError.invalidJSON }
+        // Unlike the message lists this is Feishu's raw answer, which may omit `items` when there are none.
+        let items = data["items"] as? [[String: Any]] ?? []
 
         return items.compactMap { item in
             let reactionId = (item["reaction_id"] as? String) ?? ""
@@ -469,7 +508,37 @@ public final class LarkCLIClient: @unchecked Sendable {
         return env
     }
 
+    /// The account `lark-cli` is logged in with, or `nil` when there is none. Reads local state only, so it works offline.
+    func loggedInUser() async throws -> OwnerProfile? {
+        let output = try await runRaw(args: ["auth", "status", "--json"], timeoutSeconds: 8)
+        return Self.parseLoggedInUser(from: output)
+    }
+
+    static func parseLoggedInUser(from output: Data) -> OwnerProfile? {
+        guard let root = try? JSONSerialization.jsonObject(with: output) as? [String: Any] else { return nil }
+        let data = root["data"] as? [String: Any] ?? root
+        guard let user = (data["identities"] as? [String: Any])?["user"] as? [String: Any] else { return nil }
+        func field(_ keys: String...) -> String {
+            keys.lazy.compactMap { user[$0] as? String }.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        let profile = OwnerProfile(selfId: field("openId", "open_id"), selfName: field("userName", "name"))
+        return profile.selfId.isEmpty ? nil : profile
+    }
+
     private func run(args: [String], timeoutSeconds: TimeInterval) async throws -> [String: Any] {
+        let output = try await runRaw(args: args, timeoutSeconds: timeoutSeconds)
+        guard let obj = try? JSONSerialization.jsonObject(with: output) as? [String: Any] else {
+            throw LarkCLIError.invalidJSON
+        }
+        let ok = (obj["ok"] as? Bool) ?? false
+        let identity = (obj["identity"] as? String) ?? ""
+        guard ok && identity == "user" else {
+            throw LarkCLIError.apiError("ok=\(ok) identity=\(identity)")
+        }
+        return obj
+    }
+
+    private func runRaw(args: [String], timeoutSeconds: TimeInterval) async throws -> Data {
         guard FileManager.default.isExecutableFile(atPath: binaryPath) else {
             throw LarkCLIError.binaryNotFound(binaryPath)
         }
@@ -507,7 +576,7 @@ public final class LarkCLIClient: @unchecked Sendable {
                 let errBox = DataBox()
                 let ioGroup = DispatchGroup()
 
-                let complete: (Result<[String: Any], Error>) -> Void = { result in
+                let complete: (Result<Data, Error>) -> Void = { result in
                     finishLock.lock()
                     defer { finishLock.unlock() }
                     guard !finished else { return }
@@ -550,17 +619,7 @@ public final class LarkCLIClient: @unchecked Sendable {
                             complete(.failure(LarkCLIError.executionFailed(proc.terminationStatus, String(errStr.prefix(160)))))
                             return
                         }
-                        guard let obj = try? JSONSerialization.jsonObject(with: outData) as? [String: Any] else {
-                            complete(.failure(LarkCLIError.invalidJSON))
-                            return
-                        }
-                        let ok = (obj["ok"] as? Bool) ?? false
-                        let identity = (obj["identity"] as? String) ?? ""
-                        guard ok && identity == "user" else {
-                            complete(.failure(LarkCLIError.apiError("ok=\(ok) identity=\(identity)")))
-                            return
-                        }
-                        complete(.success(obj))
+                        complete(.success(outData))
                     }
                 }
 

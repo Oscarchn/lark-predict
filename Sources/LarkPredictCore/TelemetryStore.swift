@@ -7,6 +7,8 @@ public enum ReplyOutcome: String, Codable, Equatable, Sendable, CaseIterable {
     case pending
     case selectedUnverified
     case superseded
+    /// The user's reply could never be looked up, so nothing is known about it. Excluded from every rate.
+    case unverifiable
     case exactHit
     case editedHit
     case shortMiss
@@ -28,7 +30,7 @@ public enum ReplyOutcome: String, Codable, Equatable, Sendable, CaseIterable {
         switch self {
         case .exactHit, .editedHit, .shortMiss:
             return true
-        case .pending, .selectedUnverified, .superseded, .explicitDismiss, .silentIgnore, .assistedSeed, .longFormOutOfScope,
+        case .pending, .selectedUnverified, .superseded, .unverifiable, .explicitDismiss, .silentIgnore, .assistedSeed, .longFormOutOfScope,
              .nonTextOutOfScope, .selectedThenAbandoned, .reconcileMismatch,
              .reactionHit, .reactionUndone, .reactionMissedOpportunity, .reactionWrongEmoji:
             return false
@@ -291,7 +293,7 @@ public struct PendingReconciliationItem: Equatable, Sendable {
     public let shownAt: Date
     public let lastShownAt: Date
     public let chosenAt: Date?
-    public let chatId: String
+    public private(set) var chatId: String
     public let chatName: String
     public let chatType: String
     public let lastIncomingMsgId: String
@@ -344,6 +346,12 @@ public struct PendingReconciliationItem: Equatable, Sendable {
         self.chosenReactionEmoji = chosenReactionEmoji
         self.reactionUndone = reactionUndone
         self.threadId = threadId
+    }
+
+    func inChat(_ id: String) -> Self {
+        var copy = self
+        copy.chatId = id
+        return copy
     }
 }
 
@@ -1140,6 +1148,7 @@ public final class TelemetryStore: @unchecked Sendable {
         reconciledAt: Date = Date(),
         matchedSentMsgId: String? = nil,
         superseded: Bool = false,
+        unverifiable: Bool = false,
         expected: PendingReconciliationItem? = nil
     ) -> ReplyOutcome {
         lock.lock()
@@ -1200,6 +1209,9 @@ public final class TelemetryStore: @unchecked Sendable {
 
         if superseded {
             classified = (.superseded, 0, false)
+        } else if unverifiable, [.silentIgnore, .explicitDismiss, .selectedUnverified].contains(classified.outcome) {
+            // What the app did itself (sent a pill, added a reaction) stays; the rest would be a guess.
+            classified = (.unverifiable, 0, false)
         } else if classified.outcome == .selectedUnverified && ReconcileMatcher.awaitingSend(lastShownAt: lastShownAt, now: reconciledAt) {
             return .pending
         }
@@ -1368,7 +1380,7 @@ public final class TelemetryStore: @unchecked Sendable {
             let shownReactions = (try? decoder.decode([String].self, from: Data(shownReactionsJSON.utf8))) ?? []
             let actualUserReactions = (try? decoder.decode([String].self, from: Data(actualUserReactionsJSON.utf8))) ?? []
 
-            if !shownReactions.isEmpty {
+            if !shownReactions.isEmpty, outcome != .unverifiable {
                 reactionShownCount += 1
             }
             for emoji in actualUserReactions {
@@ -1402,7 +1414,9 @@ public final class TelemetryStore: @unchecked Sendable {
             var acc = chatMap[chatKey] ?? ChatAcc(chatId: chatId, chatName: chatName, chatType: chatType)
             acc.totalShown += 1
 
-            if outcome.isReconciled {
+            if outcome == .unverifiable {
+                // Neither checked nor waiting.
+            } else if outcome.isReconciled {
                 reconciledTotal += 1
                 if reconciledAt > lastEvoAt {
                     newReconciled += 1
@@ -1412,7 +1426,7 @@ public final class TelemetryStore: @unchecked Sendable {
             }
 
             switch outcome {
-            case .pending, .selectedUnverified, .superseded:
+            case .pending, .selectedUnverified, .superseded, .unverifiable:
                 break
             case .exactHit:
                 exactHits += 1

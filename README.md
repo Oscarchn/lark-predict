@@ -8,7 +8,7 @@ macOS 飞书（Lark）桌面端的**类 ChatGPT 预测回复助手**：根据当
 
 - **目标客户端**：macOS 企业版 Lark 桌面端（Electron 架构）。
 - **Swift 原生桌面端范式**：采用 Swift Package + 菜单栏 App + LaunchAgent 打包部署方式。
-- **飞书个人态上下文**：通过 `lark-cli --as user`（环境变量 `LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1`）实时拉取近期单聊/群聊消息，也可在配置中可选接入本地缓存库与 `owner_context`。
+- **飞书个人态上下文**：通过 `lark-cli --as user`（环境变量 `LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1`）实时拉取近期单聊/群聊消息，也可在配置中可选接入本地缓存库与 `owner_context`。没有配置 `feishuConfigPath` 时，会从 `lark-cli auth status` 识别本人（只读本地登录状态，失败会重试，日志不记录身份）；配置文件里写了本人信息则以配置为准。
 - **模型推理**：使用本机 macOS Keychain 中已存储的 Gemini API Key，默认调用 **`gemini-4-hydrogen`**（显式设置 `thinking_level = "LOW"` 以兼顾速度与多模态理解力），并保留模型配置项以便随时切换至 `gemini-3.5-flash-lite`。
 
 ## 核心交互设计
@@ -68,13 +68,13 @@ lark-predict rollback            # 一键回滚到上一版策略参数
 lark-predict logs                # 查看运行日志（不含密钥与消息原文）
 ```
 
-> **默认开启白名单防浪费（`whitelistOnly: true`）**：初始白名单为空时不会调用 Gemini API 或 `lark-cli`，0 Token 消耗。在飞书切到目标群后，可直接在菜单栏点「允许『群名』使用预测」，或在设置页 / CLI 加入白名单。
+> **默认开启白名单防浪费（`whitelistOnly: true`）**：初始白名单为空时不会调用 Gemini API，也不会读取飞书消息，0 Token 消耗。在飞书切到目标群后，可直接在菜单栏点「允许『群名』使用预测」，或在设置页 / CLI 加入白名单。
 >
 ### 策略自进化闭环（Mac & Windows 对齐）
 
 - **少打扰**：同一会话或话题的同一条来信最多自动弹两次，按 `Esc` 或关闭后切回来也不重弹。话题遵守父群的「仅 @ 我」设置，缓存和秒出也不例外。`⌃⌥P`（Windows `Ctrl+Alt+P`）可手动唤起，仍遵守白名单和静音设置。
 - **自动安静**：群里连续关闭 2 次或无视 4 次后，只在被 @ 时自动弹。话题计入父群，私聊不计。采纳、本人发言、手动触发、被 @ 或满 12 小时后恢复。计数和展示上限只在内存，重启清零。策略可调整 `quietAfterDismisses`（1–5）、`quietAfterIgnores`（2–10），全局或单群可关闭 `quietModeEnabled`。
-- **真实核对**：每条实发消息只计一次，旧待核对记录标记为 `superseded`。点选后若一直未检测到实际发送则记为「点选未核实 (`selected_unverified`)」，不算命中或没回复；低相似度改写（< 0.35）记 `short_miss`；表情表态成功记 `reaction_hit`。长文、图片、表情单独统计。
+- **真实核对**：每条实发消息只计一次，旧待核对记录标记为 `superseded`。点选后若一直未检测到实际发送则记为「点选未核实 (`selected_unverified`)」，不算命中或没回复；低相似度改写（< 0.35）记 `short_miss`；表情表态成功记 `reaction_hit`。长文、图片、表情单独统计。Mac 端读取失败（断网、`lark-cli` 报错、认不出会话）时不会当成没回复，会稍后重查；72 小时仍查不到则记为「无法核实 (`unverifiable`)」，不计入任何比率。
 - **版本成绩单**：进化中心和 `lark-predict metrics` 的 `versionScoreboard` 按版本统计近 14 天的已核对展示、没回复率、核实命中、采纳率、未核实点选、表情命中及各类拦截。每版与最近可评估的旧版对比；主模型不同不比较。采纳率升、没回复率降是改善方向，指标冲突时记持平。核实命中率下降超过 10 个百分点才提示回滚。
 - **体检门槛**：当前版本有 20 条域内短句或 60 次已核对展示即可评估（`evolutionMinInScopePerVersion`、`evolutionMinImpressionsPerVersion`）。没有待审批提案、上次自动体检已过 20 小时才自动跑。生效满 7 天且已有 10 次已核对展示也可体检。手动体检不限，样本不足时仅供参考。
 - **批准前看实际改动**：离线策略专家输出原子编辑清单（`globalEdits` / `chatEdits`），端侧确定性展示「字段：旧值 → 新值｜原因」，禁止空列表误删规则；校验失败自动修复一次，仍无效则锁定批准按钮。
