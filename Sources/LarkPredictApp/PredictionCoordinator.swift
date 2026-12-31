@@ -86,7 +86,10 @@ final class PredictionCoordinator {
 
     private var currentSnapshot: AXChatSnapshot?
     private var conversation = ConversationTracker()
-    private var currentResolvedContext: ResolvedChatContext?
+    private var currentResolvedContext: ResolvedChatContext? {
+        didSet { resolvedContextEpoch = conversation.epoch }
+    }
+    private var resolvedContextEpoch: UInt64 = 0
     private var currentSuggestions: [ReplySuggestion] = [] {
         didSet { suggestionsEpoch = conversation.epoch }
     }
@@ -94,6 +97,8 @@ final class PredictionCoordinator {
     private var currentReactions: [ReactionSuggestion] = []
     private var currentReactionTargetMessageId: String = ""
     private var currentContinuation: String?
+    /// The draft and conversation `currentContinuation` continues.
+    private var continuationOrigin: (epoch: UInt64, draft: String) = (0, "")
     private var activeShownEventId: String?
     private var pendingUndoReaction: (eventId: String?, messageId: String, reactionId: String, emojiType: String)?
     private var lastPredictionAtByChat: [String: Date] = [:]
@@ -414,7 +419,7 @@ final class PredictionCoordinator {
             let parent = snap.parentChatName.trimmingCharacters(in: .whitespacesAndNewlines)
             if snap.isThread {
                 if !parent.isEmpty { return parent }
-                let resolvedParent = currentResolvedContext?.parentChatName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let resolvedParent = visibleChatContext?.parentChatName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if !resolvedParent.isEmpty { return resolvedParent }
             }
             let active = snap.chatName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -811,6 +816,11 @@ final class PredictionCoordinator {
             fastReactionContext = nil
             debounceTask?.cancel()
             currentSuggestions = []
+            let epoch = conversation.epoch
+            if currentContinuation != nil && continuationOrigin != (epoch, snapshot.draftText) {
+                currentContinuation = nil
+                continuationEngine.cancel()
+            }
             if currentContinuation == nil && overlay.isVisible {
                 overlay.hide()
                 syncHotkeyState()
@@ -818,15 +828,17 @@ final class PredictionCoordinator {
 
             Task { [weak self] in
                 guard let self else { return }
+                let isCurrent = { self.conversation.epoch == epoch && self.currentSnapshot?.draftText == snapshot.draftText }
                 let pre = self.isSnapshotPreAllowed(snapshot)
                 let allowed: Bool
                 if pre.allowed {
                     allowed = true
-                } else if snapshot.isThread, let resolved = self.currentResolvedContext, resolved.isThread {
+                } else if snapshot.isThread, let resolved = self.visibleChatContext, resolved.isThread {
                     allowed = self.isResolvedContextAllowed(resolved)
                 } else {
                     allowed = await self.isAllowed(chatName: snapshot.parentChatName.isEmpty ? snapshot.chatName : snapshot.parentChatName)
                 }
+                guard isCurrent() else { return }
                 self.currentChatAllowedState = allowed
                 guard allowed else {
                     self.continuationEngine.cancel()
@@ -836,9 +848,11 @@ final class PredictionCoordinator {
                 }
                 let owner = await self.contextProvider.currentOwnerProfile()
                 self.cachedOwnerProfile = owner
-                let recentMsgs = self.currentResolvedContext?.messages ?? []
+                guard isCurrent() else { return }
+                let resolved = self.visibleChatContext
+                let recentMsgs = resolved?.messages ?? Self.messagesOnScreen(snapshot)
                 let contPolicy = self.activePolicy.effectivePolicy(
-                    forChatId: self.currentResolvedContext?.chatId ?? "",
+                    forChatId: resolved?.chatId ?? "",
                     chatName: snapshot.parentChatName.isEmpty ? snapshot.chatName : snapshot.parentChatName
                 )
                 await MainActor.run {
@@ -856,10 +870,13 @@ final class PredictionCoordinator {
                     ) { [weak self] expectedDraft, suffix in
                         guard let self,
                               self.axMonitor.isLarkFrontmost,
-                              self.currentSnapshot?.draftText == expectedDraft else {
+                              let current = self.currentSnapshot,
+                              self.conversation.confirms(epoch, snapshot: current),
+                              current.draftText == expectedDraft else {
                             return
                         }
                         self.currentContinuation = suffix
+                        self.continuationOrigin = (epoch, expectedDraft)
                         self.overlay.show(
                             .continuation(suffix),
                             windowFrameCG: snapshot.windowFrameCG,
@@ -2134,6 +2151,15 @@ final class PredictionCoordinator {
     }
 
     private func acceptContinuation(_ suffix: String) {
+        let origin = continuationOrigin
+        let isTargetCurrent = { [weak self] in
+            guard let self else { return false }
+            return self.isStillShowing(epoch: origin.epoch) && self.currentSnapshot?.draftText == origin.draft
+        }
+        guard currentContinuation == suffix, isTargetCurrent() else {
+            AppLog.info("Continuation skipped: draft or conversation changed since it was shown")
+            return
+        }
         // Safety redline: Tab continuation ONLY pastes at the active caret (never clicks mid-box, never auto-sends).
         paster.paste(
             text: suffix,
@@ -2142,7 +2168,7 @@ final class PredictionCoordinator {
             inputBoxFrameCG: axMonitor.latestInputFrameCG,
             sendEnterAfterPaste: false,
             preserveCaret: true,
-            isTargetCurrent: { true }
+            isTargetCurrent: isTargetCurrent
         )
         currentContinuation = nil
         overlay.hide()
@@ -2162,7 +2188,7 @@ final class PredictionCoordinator {
             recentSelfSendGuard.noteSent(chatKey: chatKey, draftText: trimmedDraft)
         }
         draftAdoptionTracker.noteEnterPressed(chatKey: chatKey)
-        if let chatId = currentResolvedContext?.chatId, !chatId.isEmpty {
+        if let chatId = visibleChatContext?.chatId, !chatId.isEmpty {
             quietTracker.reset(chatId)
         }
         continuationEngine.cancel()
@@ -2189,6 +2215,17 @@ final class PredictionCoordinator {
 
     private func currentDraftChatKey(for snapshot: AXChatSnapshot?) -> String {
         snapshot?.conversationKey ?? activeChatNameForTrigger
+    }
+
+    /// The fetched context, unless the user has moved on to another conversation since.
+    private var visibleChatContext: ResolvedChatContext? {
+        resolvedContextEpoch == conversation.epoch ? currentResolvedContext : nil
+    }
+
+    private static func messagesOnScreen(_ snapshot: AXChatSnapshot) -> [ChatMessage] {
+        AXTextCleaner.filterRealMessageLines(snapshot.visibleMessages, chatName: snapshot.chatName).suffix(6).map {
+            ChatMessage(id: "", chatId: "", senderId: "", senderName: "", senderType: "user", msgType: "text", text: $0, createdAt: 0)
+        }
     }
 
     /// Re-reads Lark and checks that it still shows the conversation numbered `epoch`.
