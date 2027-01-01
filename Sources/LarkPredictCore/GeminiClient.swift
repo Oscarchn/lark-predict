@@ -840,6 +840,35 @@ public final class GeminiClient: @unchecked Sendable {
         return result
     }
 
+    /// Shadow-only judgement; see `ReplyNeedShadow`.
+    public func decideReplyNeed(
+        apiKey: String,
+        model: String,
+        owner: OwnerProfile,
+        chatName: String,
+        chatType: String,
+        messages: [ChatMessage]
+    ) async throws -> (probability: Double, inputTokens: Int, elapsedMs: Int) {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw GeminiClientError.httpError(statusCode: 401, message: "Missing Gemini API key")
+        }
+        let bodyData = try ReplyNeedShadow.buildRequestBody(
+            model: model, owner: owner, chatName: chatName, chatType: chatType, messages: messages
+        )
+        let started = ContinuousClock.now
+        let (data, _) = try await post(
+            url: Self.decisionsEndpointURL,
+            apiKey: trimmedKey,
+            bodyData: bodyData,
+            sessionKind: .decision
+        )
+        let elapsed = started.duration(to: .now).components
+        let elapsedMs = Int(elapsed.seconds * 1000) + Int(elapsed.attoseconds / 1_000_000_000_000_000)
+        let parsed = try ReplyNeedShadow.parse(data)
+        return (parsed.probability, parsed.inputTokens, elapsedMs)
+    }
+
     /// Builds a click-unbiased semantic grading request for 90s background reconciliation.
     /// Intentionally excludes click/chosen pill metadata so semantic similarity is not biased by abandoned clicks.
     public static func buildSemanticGradeRequestBody(

@@ -617,6 +617,8 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
     public var decisionModel: String
     public var decisionFastReactionsEnabled: Bool
     public var decisionSemanticGradingEnabled: Bool
+    /// Records the decision model's "needs a reply" judgement without changing the overlay. Off by default.
+    public var replyNeedShadowEnabled: Bool
     public var skippedUpdateVersion: String
     public var lastNotifiedUpdateVersion: String
 
@@ -680,6 +682,7 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
         decisionModel: String = "gemini-decision-1",
         decisionFastReactionsEnabled: Bool = true,
         decisionSemanticGradingEnabled: Bool = true,
+        replyNeedShadowEnabled: Bool = false,
         skippedUpdateVersion: String = "",
         lastNotifiedUpdateVersion: String = ""
     ) {
@@ -722,6 +725,7 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
         self.decisionModel = decisionModel
         self.decisionFastReactionsEnabled = decisionFastReactionsEnabled
         self.decisionSemanticGradingEnabled = decisionSemanticGradingEnabled
+        self.replyNeedShadowEnabled = replyNeedShadowEnabled
         self.skippedUpdateVersion = skippedUpdateVersion
         self.lastNotifiedUpdateVersion = lastNotifiedUpdateVersion
     }
@@ -781,6 +785,7 @@ public struct LarkPredictConfig: Codable, Equatable, Sendable {
         decisionModel = try c.decodeIfPresent(String.self, forKey: .decisionModel) ?? d.decisionModel
         decisionFastReactionsEnabled = try c.decodeIfPresent(Bool.self, forKey: .decisionFastReactionsEnabled) ?? d.decisionFastReactionsEnabled
         decisionSemanticGradingEnabled = try c.decodeIfPresent(Bool.self, forKey: .decisionSemanticGradingEnabled) ?? d.decisionSemanticGradingEnabled
+        replyNeedShadowEnabled = try c.decodeIfPresent(Bool.self, forKey: .replyNeedShadowEnabled) ?? d.replyNeedShadowEnabled
         skippedUpdateVersion = try c.decodeIfPresent(String.self, forKey: .skippedUpdateVersion) ?? d.skippedUpdateVersion
         lastNotifiedUpdateVersion = try c.decodeIfPresent(String.self, forKey: .lastNotifiedUpdateVersion) ?? d.lastNotifiedUpdateVersion
     }

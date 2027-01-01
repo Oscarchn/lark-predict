@@ -70,6 +70,7 @@ final class PredictionCoordinator {
     let continuationEngine: TypingContinuationEngine
     let policyStore: PolicyStore
     let telemetryStore: TelemetryStore
+    private lazy var replyNeedShadowStore = ReplyNeedShadowStore()
 
     private(set) var activePolicy: StrategyPolicy
     private(set) var telemetrySummary: TelemetrySummary = .empty
@@ -1291,6 +1292,8 @@ final class PredictionCoordinator {
                 return
             }
 
+            self.observeReplyNeedShadow(resolved)
+
             if resolved.isLastMessageFromSelf {
                 self.quietTracker.reset(resolved.chatId)
                 self.selfMessageGate.noteKnownSelfLast(fingerprint: snapshot.contentFingerprint)
@@ -1440,6 +1443,9 @@ final class PredictionCoordinator {
             if skipsText {
                 self.telemetryStore.recordGate(policyVersion: effectivePolicy.policyVersion, chatId: resolved.chatId, reason: .noReplyNeeded)
                 AppLog.info("Text track skipped reason=noReplyNeeded")
+            }
+            if !manual {
+                self.judgeReplyNeedInShadow(resolved, owner: owner, ruleSkippedText: skipsText)
             }
 
             if swrHit == nil || skipsText {
@@ -3008,5 +3014,51 @@ final class PredictionCoordinator {
             suggestionCount: currentSuggestions.count,
             isContinuationVisible: currentContinuation != nil || draftRewrite?.sentence != nil
         )
+    }
+
+    // MARK: - Reply-need shadow run
+
+    // Both helpers run in their own tasks and never touch overlay or prediction state.
+    private func observeReplyNeedShadow(_ resolved: ResolvedChatContext) {
+        guard config.replyNeedShadowEnabled else { return }
+        let store = replyNeedShadowStore
+        let provider = contextProvider
+        Task {
+            let owner = await provider.currentOwnerProfile()
+            store.observe(chatId: resolved.chatId, messages: resolved.messages, owner: owner)
+        }
+    }
+
+    private func judgeReplyNeedInShadow(_ resolved: ResolvedChatContext, owner: OwnerProfile, ruleSkippedText: Bool) {
+        let messageId = resolved.lastMessageId
+        guard config.replyNeedShadowEnabled,
+              !resolved.isLastMessageFromSelf,
+              messageId.hasPrefix("om_"),
+              !resolved.messages.isEmpty,
+              let apiKey = try? keychain.loadSecret(service: config.keychainService, account: config.keychainAccount),
+              replyNeedShadowStore.claim(messageId: messageId) else { return }
+        let store = replyNeedShadowStore
+        let client = gemini
+        let model = config.decisionModel
+        let ownerKnown = resolved.messages.contains {
+            owner.isSelf(senderId: $0.senderId, senderName: $0.senderName)
+        }
+        Task {
+            do {
+                let result = try await client.decideReplyNeed(
+                    apiKey: apiKey, model: model, owner: owner,
+                    chatName: resolved.chatName, chatType: resolved.chatType, messages: resolved.messages
+                )
+                store.append(ReplyNeedShadowRecord(
+                    kind: .judgement, at: Date().timeIntervalSince1970, chatId: resolved.chatId, messageId: messageId,
+                    chatType: resolved.chatType, model: model, needsReplyProbability: result.probability,
+                    ruleSkippedText: ruleSkippedText, ownerKnown: ownerKnown,
+                    latencyMs: result.elapsedMs, inputTokens: result.inputTokens
+                ))
+            } catch {
+                store.release(messageId: messageId)
+                AppLog.info("Reply-need shadow failed")
+            }
+        }
     }
 }
